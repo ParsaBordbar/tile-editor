@@ -1177,6 +1177,22 @@
       0
     ]
   },
+  "items": [
+    {
+      "id": "item-1",
+      "x": 4,
+      "y": 5,
+      "tile": 288,
+      "weight": 1
+    },
+    {
+      "id": "item-2",
+      "x": 5,
+      "y": 9,
+      "tile": 289,
+      "weight": 2
+    }
+  ],
   "plates": [
     {
       "id": "plate-1",
@@ -1194,7 +1210,8 @@
         "dy": 0,
         "tile": 0,
         "rotation": 0
-      }
+      },
+      "minWeight": 2
     }
   ]
 }

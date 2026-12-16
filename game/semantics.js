@@ -33,7 +33,10 @@ const hazardIds = new Set();
 
 for (const tile of atlas.tiles) {
   const name = tile.name.toLowerCase();
-  if (SOLID_NAME_KEYWORDS.some((keyword) => name.includes(keyword))) solidIds.add(tile.id);
+  if (tile.group === "Chess"
+      || SOLID_NAME_KEYWORDS.some((keyword) => name.includes(keyword))) {
+    solidIds.add(tile.id);
+  }
   if (HAZARD_NAME_KEYWORDS.some((keyword) => name.includes(keyword))) hazardIds.add(tile.id);
   if (NON_SOLID_EXPLICIT.has(tile.id)) solidIds.delete(tile.id);
 }

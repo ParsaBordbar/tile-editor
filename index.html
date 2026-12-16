@@ -54,6 +54,7 @@
         <button data-tool="fill" aria-pressed="false" title="Fill (F)"><span aria-hidden="true">▨</span> Fill</button>
         <button data-tool="pick" aria-pressed="false" title="Pick tile (I)"><span aria-hidden="true">⊹</span> Pick</button>
         <button data-tool="plate" aria-pressed="false" title="Pressure plate (P)"><span aria-hidden="true">◉</span> Plate</button>
+        <button data-tool="item" aria-pressed="false" title="Carryable item (T)"><span aria-hidden="true">▣</span> Item</button>
       </div>
       <div class="viewport" id="viewport">
         <div class="board-wrap">
@@ -121,6 +122,7 @@
             </select>
           </label>
           <label>Target layer<select id="plate-layer"></select></label>
+          <label>Minimum weight<input id="plate-min-weight" type="number" min="1" max="99" step="1"></label>
           <div class="plate-rect">
             <label>X<input id="plate-x" type="number" min="0" max="127" step="1"></label>
             <label>Y<input id="plate-y" type="number" min="0" max="127" step="1"></label>
@@ -139,6 +141,19 @@
         </div>
       </section>
       <section class="inspector-section">
+        <h3>Item</h3>
+        <p id="item-empty" class="plate-hint">Choose the <strong>Item</strong> tool (<kbd>T</kbd>), then click a cell to add or select a carryable item.</p>
+        <div id="item-editor" class="plate-editor" hidden>
+          <p id="item-summary" class="plate-hint"></p>
+          <p id="item-tile-label" class="plate-hint"></p>
+          <div class="plate-rect">
+            <button id="item-use-tile" type="button">Use selected tile</button>
+            <label>Weight<input id="item-weight" type="number" min="1" max="99" step="1"></label>
+          </div>
+          <button id="item-delete" class="plate-delete" type="button">Remove item</button>
+        </div>
+      </section>
+      <section class="inspector-section">
         <h3>Map size</h3>
         <form id="resize-form" class="size-form">
           <label>Columns<input name="width" type="number" min="1" max="128" required></label>
@@ -148,7 +163,7 @@
       </section>
       <details class="shortcuts">
         <summary>Keyboard shortcuts</summary>
-        <dl><dt>Brush / Erase</dt><dd><kbd>B</kbd> <kbd>E</kbd></dd><dt>Fill / Pick</dt><dd><kbd>F</kbd> <kbd>I</kbd></dd><dt>Pressure plate</dt><dd><kbd>P</kbd></dd><dt>Rotate brush</dt><dd><kbd>R</kbd></dd><dt>Toggle grid</dt><dd><kbd>G</kbd></dd><dt>Undo</dt><dd><kbd>Ctrl/⌘ Z</kbd></dd><dt>Redo</dt><dd><kbd>Ctrl/⌘ Shift Z</kbd></dd></dl>
+        <dl><dt>Brush / Erase</dt><dd><kbd>B</kbd> <kbd>E</kbd></dd><dt>Fill / Pick</dt><dd><kbd>F</kbd> <kbd>I</kbd></dd><dt>Pressure plate</dt><dd><kbd>P</kbd></dd><dt>Item</dt><dd><kbd>T</kbd></dd><dt>Rotate brush</dt><dd><kbd>R</kbd></dd><dt>Toggle grid</dt><dd><kbd>G</kbd></dd><dt>Undo</dt><dd><kbd>Ctrl/⌘ Z</kbd></dd><dt>Redo</dt><dd><kbd>Ctrl/⌘ Shift Z</kbd></dd></dl>
       </details>
     </aside>
   </main>

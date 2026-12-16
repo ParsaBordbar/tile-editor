@@ -125,7 +125,8 @@ summary { cursor: pointer; color: var(--muted); }
 .plate-editor { display: grid; gap: 8px; }
 .plate-rect { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
 .plate-editor button { min-height: 30px; font-size: 11px; padding: 0 6px; }
-.plate-editor #plate-use-tile { width: 100%; }
+.plate-editor #plate-use-tile, .plate-editor #item-use-tile { width: 100%; }
+.plate-editor #plate-min-weight, .plate-editor #item-weight { width: 100%; }
 .plate-delete { color: #ffb4b4; }
 .size-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
 .size-form > button { grid-column: 1 / -1; }

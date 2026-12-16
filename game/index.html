@@ -9,9 +9,13 @@
 <body>
   <canvas id="game"></canvas>
   <div id="hud">
-    <div id="health" role="img" aria-label="Health: 3 of 3"></div>
-    <div id="world-title">loading…</div>
-    <div class="hint">WASD / arrows: move &nbsp;·&nbsp; 1: torch &nbsp;·&nbsp; +/-: zoom &nbsp;·&nbsp; avoid spikes &amp; lava &nbsp;·&nbsp; levels stitched from <code>levels/world.json</code></div>
+    <canvas id="hud-canvas" aria-hidden="true"></canvas>
+    <div class="sr-only">
+      <div id="health" role="img" aria-label="Health: 3 of 3"></div>
+      <div id="carry" role="status" aria-live="polite">Hands empty</div>
+      <div id="world-title">loading…</div>
+      <div class="hint">WASD / arrows: move · E / Space: pick up / place · 1: torch · +/-: zoom · avoid spikes &amp; lava</div>
+    </div>
   </div>
   <div id="error" hidden></div>
   <script src="../assets/tiles.js" defer></script>

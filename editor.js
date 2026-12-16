@@ -14,6 +14,7 @@ const redoStack = [];
 const toolButtons = [...document.querySelectorAll("[data-tool]")];
 const plateModes = new Set(["hold", "toggle", "once"]);
 const actionTypes = new Set(["move", "clear", "fill"]);
+const ITEM_WEIGHT_MAX = 99;
 
 const sheet = new Image();
 sheet.src = atlasImageData;
@@ -23,6 +24,7 @@ let selected = 1;
 let layer = "Ground";
 let selectedRotation = 0;
 let selectedPlateId = null;
+let selectedItemId = null;
 let tool = "paint";
 let zoom = 2;
 let gridVisible = true;
@@ -43,6 +45,7 @@ function emptyLevel(title, width, height) {
     layers: Object.fromEntries(defaultLayerNames.map((name) => [name, Array(cells).fill(0)])),
     rotations: Object.fromEntries(defaultLayerNames.map((name) => [name, Array(cells).fill(0)])),
     plates: [],
+    items: [],
   };
 }
 
@@ -107,6 +110,8 @@ function validatePlates(data, width, height, layerOrder) {
     if (cells.has(plateIndex)) invalid();
     cells.add(plateIndex);
     if (!plateModes.has(plate.mode)) invalid();
+    const minWeight = plate.minWeight === undefined ? 1 : plate.minWeight;
+    if (!Number.isInteger(minWeight) || minWeight < 1 || minWeight > ITEM_WEIGHT_MAX) invalid();
     const action = plate.action;
     if (!action || typeof action !== "object" || Array.isArray(action)) invalid();
     if (!actionTypes.has(action.type) || !layerOrder.includes(action.layer)) invalid();
@@ -129,6 +134,7 @@ function validatePlates(data, width, height, layerOrder) {
       x: plate.x,
       y: plate.y,
       mode: plate.mode,
+      minWeight,
       action: {
         type: action.type,
         layer: action.layer,
@@ -142,6 +148,31 @@ function validatePlates(data, width, height, layerOrder) {
         rotation: action.type === "fill" ? action.rotation : 0,
       },
     };
+  });
+}
+
+function validateItems(data, width, height) {
+  if (data.items === undefined) return [];
+  if (!Array.isArray(data.items)) throw Error("The file contains invalid items.");
+  const cell = (value, max) => Number.isInteger(value) && value >= 0 && value < max;
+  const ids = new Set();
+  const cells = new Set();
+  return data.items.map((item, index) => {
+    const invalid = () => {
+      throw Error("Item #" + (index + 1) + " in this file is invalid.");
+    };
+    if (!item || typeof item !== "object" || Array.isArray(item)) invalid();
+    const id = typeof item.id === "string" && item.id.trim() ? item.id : "item-" + (index + 1);
+    if (ids.has(id)) invalid();
+    ids.add(id);
+    if (!cell(item.x, width) || !cell(item.y, height)) invalid();
+    const itemIndex = item.y * width + item.x;
+    if (cells.has(itemIndex)) invalid();
+    cells.add(itemIndex);
+    if (!Number.isInteger(item.tile) || !tiles.has(item.tile)) invalid();
+    const weight = item.weight === undefined ? 1 : item.weight;
+    if (!Number.isInteger(weight) || weight < 1 || weight > ITEM_WEIGHT_MAX) invalid();
+    return { id, x: item.x, y: item.y, tile: item.tile, weight };
   });
 }
 
@@ -199,6 +230,7 @@ function validate(data) {
     layers,
     rotations,
     plates: validatePlates(data, data.width, data.height, layerOrder),
+    items: validateItems(data, data.width, data.height),
   };
 }
 
@@ -227,6 +259,7 @@ function copyLevel() {
     layers: Object.fromEntries(level.layerOrder.map((name) => [name, [...level.layers[name]]])),
     rotations: Object.fromEntries(level.layerOrder.map((name) => [name, [...level.rotations[name]]])),
     plates: level.plates.map((plate) => ({ ...plate, action: { ...plate.action } })),
+    items: level.items.map((item) => ({ ...item })),
   };
 }
 
@@ -258,6 +291,7 @@ function replaceLevel(next, message) {
   const previous = copyLevel();
   level = next;
   selectedPlateId = null;
+  selectedItemId = null;
   remember(previous);
   syncLevel();
   notice(message);
@@ -282,6 +316,13 @@ function drawTile(ctx, tile, x, y, width, height, rotation = 0) {
   ctx.restore();
 }
 
+function drawItemTiles(ctx) {
+  for (const item of level.items) {
+    const tile = tiles.get(item.tile);
+    if (tile) drawTile(ctx, tile, item.x * cellSize, item.y * cellSize);
+  }
+}
+
 function drawMap(ctx, names) {
   ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
   ctx.imageSmoothingEnabled = false;
@@ -299,6 +340,7 @@ function drawMap(ctx, names) {
       );
     });
   }
+  drawItemTiles(ctx);
 }
 
 function drawPlateOverlays() {
@@ -343,10 +385,36 @@ function drawPlateOverlays() {
   context.restore();
 }
 
+function drawItemOverlays() {
+  const selectedItem = findSelectedItem();
+  for (const item of level.items) {
+    const x = item.x * cellSize;
+    const y = item.y * cellSize;
+    const isSelected = item === selectedItem;
+    context.save();
+    context.lineWidth = 1;
+    if (isSelected) {
+      context.fillStyle = "#ffd47924";
+      context.fillRect(x + 2, y + 2, cellSize - 4, cellSize - 4);
+    }
+    context.strokeStyle = isSelected ? "#ffd479" : "#7fd3ff";
+    context.strokeRect(x + 1.5, y + 1.5, cellSize - 3, cellSize - 3);
+    context.fillStyle = "rgba(10, 12, 18, 0.82)";
+    context.fillRect(x + 1, y + 1, 12, 10);
+    context.fillStyle = isSelected ? "#ffd479" : "#7fd3ff";
+    context.font = "8px ui-monospace, monospace";
+    context.textAlign = "center";
+    context.textBaseline = "middle";
+    context.fillText(String(item.weight), x + 7, y + 6);
+    context.restore();
+  }
+}
+
 function renderMap() {
   if (!loaded) return;
   drawMap(context, level.layerOrder.filter((name) => visible.get(name) !== false));
   drawPlateOverlays();
+  drawItemOverlays();
 }
 
 function updateScale() {
@@ -401,8 +469,10 @@ function syncLevel() {
   }
   showCursor(null);
   if (!findSelectedPlate()) selectedPlateId = null;
+  if (!findSelectedItem()) selectedItemId = null;
   renderLayers();
   renderPlatePanel();
+  renderItemPanel();
   renderRulers();
   updateScale();
   renderMap();
@@ -472,6 +542,7 @@ function setTool(next) {
     fill: "Click an area to fill it",
     pick: "Click a tile to sample it",
     plate: "Click a cell to add or select a pressure plate",
+    item: "Click a cell to add or select a carryable item",
   }[next]);
 }
 
@@ -544,6 +615,7 @@ function renderPlatePanel() {
   const { action } = plate;
   $("plate-summary").textContent = "Cell X " + plate.x + " · Y " + plate.y;
   $("plate-mode").value = plate.mode;
+  $("plate-min-weight").value = plate.minWeight;
   $("plate-action").value = action.type;
   const layerSelect = $("plate-layer");
   layerSelect.replaceChildren(...level.layerOrder.map((name) => new Option(name, name)));
@@ -601,6 +673,7 @@ function selectPlateAt(cell) {
       x: cell.x,
       y: cell.y,
       mode: "toggle",
+      minWeight: 1,
       action: {
         type: "clear",
         layer,
@@ -626,6 +699,71 @@ function selectPlateAt(cell) {
   renderPlatePanel();
   renderMap();
   notice("Pressure plate selected at " + cell.x + ", " + cell.y);
+}
+
+function findSelectedItem() {
+  return selectedItemId
+    ? level.items.find((item) => item.id === selectedItemId) || null
+    : null;
+}
+
+function findItemAt(x, y) {
+  return level.items.find((item) => item.x === x && item.y === y) || null;
+}
+
+function nextItemId() {
+  let number = level.items.length + 1;
+  while (level.items.some((item) => item.id === "item-" + number)) number += 1;
+  return "item-" + number;
+}
+
+function renderItemPanel() {
+  const item = findSelectedItem();
+  $("item-empty").hidden = !!item;
+  $("item-editor").hidden = !item;
+  if (!item) return;
+  const tile = tiles.get(item.tile);
+  $("item-summary").textContent = "Cell X " + item.x + " · Y " + item.y;
+  $("item-tile-label").textContent = tile
+    ? "Tile: " + tile.name + " (#" + tile.id + ")"
+    : "Choose a tile for this item.";
+  $("item-weight").value = item.weight;
+}
+
+function editItem(mutator, message) {
+  const item = findSelectedItem();
+  if (!item) return;
+  const previous = copyLevel();
+  mutator(item);
+  remember(previous);
+  renderItemPanel();
+  renderMap();
+  if (message) notice(message);
+}
+
+function selectItemAt(cell) {
+  let item = findItemAt(cell.x, cell.y);
+  if (!item) {
+    const previous = copyLevel();
+    item = {
+      id: nextItemId(),
+      x: cell.x,
+      y: cell.y,
+      tile: selected,
+      weight: 1,
+    };
+    level.items.push(item);
+    selectedItemId = item.id;
+    remember(previous);
+    renderItemPanel();
+    renderMap();
+    notice("Item added at " + cell.x + ", " + cell.y);
+    return;
+  }
+  selectedItemId = item.id;
+  renderItemPanel();
+  renderMap();
+  notice("Item selected at " + cell.x + ", " + cell.y);
 }
 
 function addLayer() {
@@ -842,6 +980,7 @@ function finishStroke() {
 function useTool(cell, activeTool, pointerId) {
   if (activeTool === "pick") return pick(cell);
   if (activeTool === "plate") return selectPlateAt(cell);
+  if (activeTool === "item") return selectItemAt(cell);
   if (!canEdit()) return;
   if (activeTool === "fill") return fill(cell);
   const operation = {
@@ -882,6 +1021,9 @@ function resizeMap(width, height) {
   next.plates = level.plates
     .filter((plate) => plate.x < width && plate.y < height)
     .map((plate) => fitPlateToMap(plate, width, height));
+  next.items = level.items
+    .filter((item) => item.x < width && item.y < height)
+    .map((item) => ({ ...item }));
   for (const name of level.layerOrder) {
     for (let y = 0; y < Math.min(height, level.height); y++) {
       for (let x = 0; x < Math.min(width, level.width); x++) {
@@ -1040,6 +1182,35 @@ $("plate-delete").addEventListener("click", () => {
   notice("Pressure plate removed");
 });
 
+$("plate-min-weight").addEventListener("change", (event) => {
+  editPlate((plate) => {
+    plate.minWeight = integerInRange(event.target.value, 1, ITEM_WEIGHT_MAX);
+  }, "Plate weight updated");
+});
+
+$("item-weight").addEventListener("change", (event) => {
+  editItem((item) => {
+    item.weight = integerInRange(event.target.value, 1, ITEM_WEIGHT_MAX);
+  }, "Item weight updated");
+});
+
+$("item-use-tile").addEventListener("click", () => {
+  editItem((item) => {
+    item.tile = selected;
+  }, "Item tile set to the selected tile");
+});
+
+$("item-delete").addEventListener("click", () => {
+  const item = findSelectedItem();
+  if (!item) return;
+  const previous = copyLevel();
+  level.items = level.items.filter((entry) => entry !== item);
+  selectedItemId = null;
+  remember(previous);
+  syncLevel();
+  notice("Item removed");
+});
+
 map.addEventListener("pointerdown", (event) => {
   if (!loaded || stroke || (event.button !== 0 && event.button !== 2)) return;
   const cell = pointerCell(event);
@@ -1155,7 +1326,7 @@ window.addEventListener("keydown", (event) => {
     if (key === "y" || event.shiftKey) travel(redoStack, undoStack, "Redone");
     else travel(undoStack, redoStack, "Undone");
   } else if (!event.ctrlKey && !event.metaKey && !event.altKey) {
-    const shortcuts = { b: "paint", e: "erase", f: "fill", i: "pick", p: "plate" };
+    const shortcuts = { b: "paint", e: "erase", f: "fill", i: "pick", p: "plate", t: "item" };
     if (shortcuts[key]) setTool(shortcuts[key]);
     if (key === "g") toggleGrid();
     if (key === "r") rotateSelected();

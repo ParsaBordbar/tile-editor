@@ -33,6 +33,13 @@ const DAMAGE_FLASH = 0.35;   // s screen flash after a hit
 const KNOCKBACK_DIST = 10;   // px pushed away from a hazard
 const HAZARD_MARGIN = 1;     // px contact tolerance for solid hazard tiles
 
+// Carryable items: placed on grid cells, picked up above the player's head,
+// and put back down in the facing cell. Weight slows movement and adds to
+// pressure-plate load.
+const PLAYER_WEIGHT = 1;
+const CARRY_SPEED_PENALTY = 0.22; // speed divisor per weight unit
+const ITEM_WEIGHT_MAX = 99;
+
 // Darkness & torch light (fully procedural — no asset).
 const LIGHT_REACH = 360;     // px max flood distance from the player
 const LIGHT_GROWTH = 240;    // px/s expansion while the torch is lit
@@ -55,6 +62,8 @@ const IDLE_FPS = 2;         // 2-frame idle sway
 
 const canvas = document.getElementById("game");
 const ctx = canvas.getContext("2d");
+const hudCanvas = document.getElementById("hud-canvas");
+const hudCtx = hudCanvas ? hudCanvas.getContext("2d") : null;
 const tiles = new Map(atlas.tiles.map((tile) => [tile.id, tile]));
 const sheet = new Image();
 sheet.src = atlasImageData;
@@ -70,10 +79,13 @@ const world = {
   spawn: null,       // { x, y } pixels (top-left of player box)
   maps: [],          // per-manifest level rects in pixels: {x, y, w, h, title}
   plates: [],        // pressure plates in world cell coordinates
+  items: [],         // carryable grid items: {x, y, tile, weight}
+  chessboards: [],   // detected checkerboard rects: {x, y, w, h}
 };
 
 const player = { x: 0, y: 0, vx: 0, vy: 0 };
 const health = { current: MAX_HEALTH, invuln: 0, flash: 0 };
+let heldItem = null;
 const camera = { x: 0, y: 0, zoom: DEFAULT_ZOOM, zoomTarget: DEFAULT_ZOOM };
 let activeLevel = -1;  // index into world.maps
 let recenter = false;  // true while gliding to a newly entered level
@@ -84,6 +96,35 @@ const anims = { walk: {}, idle: {} };
 const anim = { facing: "down", moving: false, time: 0 };
 const keys = new Set();
 let viewport = { w: 0, h: 0, dpr: 1 };
+
+// Pixel HUD: a fixed top strip drawn on its own canvas at an integer device
+// scale, so every heart, slot, panel and glyph stays crisp at any DPR.
+const HUD_HEIGHT = 30; // logical art pixels
+const HUD_TILE = {
+  heartFull: 290,
+  heartHalf: 291,
+  heartEmpty: 292,
+  emptyHand: 293,
+  slot: 294,
+  panel: 295,
+};
+const HUD_HINTS = [
+  "WASD MOVE  E USE  1 TORCH  +/- ZOOM",
+  "WASD MOVE  E USE  1 TORCH",
+  "WASD MOVE  E USE",
+  "WASD MOVE",
+  "WASD",
+];
+const HUD_KNIGHT_HINTS = [
+  "WASD/ARROWS: KNIGHT JUMP",
+  "WASD/ARROWS: KNIGHT",
+  "WASD/ARROWS JUMP",
+  "KNIGHT JUMP",
+];
+let hudScale = 1;
+let hudViewW = 0;
+let hudTitle = "loading…";
+let hudItemFlash = 0;
 
 // Torch: press 1 to light it (the flood expands 360° until walls stop it),
 // press 1 again to extinguish. The light is carried by the player.
@@ -128,6 +169,33 @@ function validateLevel(level, file) {
       }
     }
   }
+  if (level.items !== undefined) {
+    if (!Array.isArray(level.items)) fail(`${file}: invalid items.`);
+    const seenIds = new Set();
+    const seenCells = new Set();
+    for (const item of level.items) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        fail(`${file}: invalid item.`);
+      }
+      const id = typeof item.id === "string" && item.id.trim() ? item.id : "item-" + (seenIds.size + 1);
+      if (seenIds.has(id)) fail(`${file}: duplicate item id "${id}".`);
+      seenIds.add(id);
+      if (!Number.isInteger(item.x) || !Number.isInteger(item.y)
+          || item.x < 0 || item.y < 0 || item.x >= level.width || item.y >= level.height) {
+        fail(`${file}: invalid item position.`);
+      }
+      const cell = item.y * level.width + item.x;
+      if (seenCells.has(cell)) fail(`${file}: duplicate item cell.`);
+      seenCells.add(cell);
+      if (!Number.isInteger(item.tile) || !tiles.has(item.tile)) {
+        fail(`${file}: invalid item tile.`);
+      }
+      const weight = item.weight === undefined ? 1 : item.weight;
+      if (!Number.isInteger(weight) || weight < 1 || weight > ITEM_WEIGHT_MAX) {
+        fail(`${file}: invalid item weight.`);
+      }
+    }
+  }
   if (level.plates !== undefined) {
     if (!Array.isArray(level.plates)) fail(`${file}: invalid pressure plates.`);
     const seen = new Set();
@@ -139,6 +207,11 @@ function validateLevel(level, file) {
       if (!inX(plate.x, level.width) || !inX(plate.y, level.height)
           || !PLATE_MODES.has(plate.mode)) {
         fail(`${file}: invalid pressure plate position or mode.`);
+      }
+      if (plate.minWeight !== undefined
+          && (!Number.isInteger(plate.minWeight) || plate.minWeight < 1
+              || plate.minWeight > ITEM_WEIGHT_MAX)) {
+        fail(`${file}: invalid pressure plate weight.`);
       }
       const cell = plate.y * level.width + plate.x;
       if (seen.has(cell)) fail(`${file}: duplicate pressure plate cell.`);
@@ -242,8 +315,26 @@ async function loadWorld() {
     }
   }
 
+  loadItems(entries);
   loadPlates(entries);
   buildCollision(entries);
+  world.chessboards = detectChessboards();
+}
+
+function loadItems(entries) {
+  world.items = [];
+  entries.forEach(({ offsetX, offsetY, level }, levelIndex) => {
+    for (const item of level.items ?? []) {
+      world.items.push({
+        key: levelIndex + ":" + (item.id ?? item.x + "," + item.y),
+        level: levelIndex,
+        x: offsetX + item.x,
+        y: offsetY + item.y,
+        tile: item.tile,
+        weight: item.weight ?? 1,
+      });
+    }
+  });
 }
 
 function loadPlates(entries) {
@@ -257,6 +348,7 @@ function loadPlates(entries) {
         x: offsetX + plate.x,
         y: offsetY + plate.y,
         mode: plate.mode,
+        minWeight: plate.minWeight ?? 1,
         active: false,
         pressed: false,
         used: false,
@@ -351,7 +443,9 @@ function boxBlocked(x, y) {
   const right = x + PLAYER_W - 0.001;
   const bottom = y + PLAYER_H - 0.001;
   return isSolidAt(x, y) || isSolidAt(right, y)
-      || isSolidAt(x, bottom) || isSolidAt(right, bottom);
+      || isSolidAt(x, bottom) || isSolidAt(right, bottom)
+      || itemBlocksAt(x, y) || itemBlocksAt(right, y)
+      || itemBlocksAt(x, bottom) || itemBlocksAt(right, bottom);
 }
 
 function movePlayer(dx, dy) {
@@ -363,6 +457,208 @@ function movePlayer(dx, dy) {
     const next = player.y + dy;
     if (!boxBlocked(player.x, next)) player.y = next;
   }
+}
+
+// ---------------------------------------------------------------- items
+
+function itemAtCell(cx, cy) {
+  return world.items.find((item) => item.x === cx && item.y === cy) || null;
+}
+
+function itemBlocksAt(px, py) {
+  const cx = Math.floor(px / CELL);
+  const cy = Math.floor(py / CELL);
+  return itemAtCell(cx, cy) !== null;
+}
+
+function playerCell() {
+  return {
+    x: Math.floor((player.x + PLAYER_W / 2) / CELL),
+    y: Math.floor((player.y + PLAYER_H / 2) / CELL),
+  };
+}
+
+function facingCell() {
+  const cell = playerCell();
+  const dirs = { left: [-1, 0], right: [1, 0], up: [0, -1], down: [0, 1] };
+  const [dx, dy] = dirs[anim.facing] || [0, 1];
+  return { x: cell.x + dx, y: cell.y + dy };
+}
+
+function canPlaceItemAt(cx, cy) {
+  if (!Number.isInteger(cx) || !Number.isInteger(cy)
+      || cx < 0 || cy < 0 || cx >= world.width || cy >= world.height) {
+    return false;
+  }
+  if (world.solid[cy * world.width + cx] === 1) return false;
+  return itemAtCell(cx, cy) === null;
+}
+
+function updateHudCarry() {
+  const el = document.getElementById("carry");
+  if (!el) return;
+  if (!heldItem) {
+    el.textContent = "Hands empty";
+    delete el.dataset.item;
+    return;
+  }
+  const tile = tiles.get(heldItem.tile);
+  el.textContent = `Holding ${tile?.name ?? "item"} · weight ${heldItem.weight}`;
+  el.dataset.item = String(heldItem.tile);
+}
+
+function pickUpItem(item) {
+  world.items = world.items.filter((entry) => entry !== item);
+  heldItem = item;
+  hudItemFlash = 1;
+  updateHudCarry();
+}
+
+function placeHeldItem() {
+  if (!heldItem) return;
+  const cell = facingCell();
+  if (!canPlaceItemAt(cell.x, cell.y)) return;
+  heldItem.x = cell.x;
+  heldItem.y = cell.y;
+  world.items.push(heldItem);
+  heldItem = null;
+  hudItemFlash = 1;
+  updateHudCarry();
+}
+
+function dropHeldItemAtPlayer() {
+  if (!heldItem) return;
+  const cell = playerCell();
+  if (canPlaceItemAt(cell.x, cell.y)) {
+    heldItem.x = cell.x;
+    heldItem.y = cell.y;
+    world.items.push(heldItem);
+  }
+  heldItem = null;
+  hudItemFlash = 1;
+  updateHudCarry();
+}
+
+function interactItem() {
+  if (heldItem) {
+    placeHeldItem();
+    return;
+  }
+  const cell = facingCell();
+  const item = itemAtCell(cell.x, cell.y) || itemAtCell(playerCell().x, playerCell().y);
+  if (item) pickUpItem(item);
+}
+
+// ------------------------------------------------------------- chessboards
+
+// A chessboard is any maximal checkerboard rectangle painted on the Ground
+// layer with two different walkable tiles (the demo room uses light/dark
+// stone). No extra JSON fields are needed: the level format stays unchanged.
+function detectChessboards() {
+  const ground = world.layers.get("Ground") || world.layers.get(world.layerOrder[0]);
+  if (!ground) return [];
+  const { width: W, height: H } = world;
+  const data = ground.data;
+  const boards = [];
+  const contains = (outer, inner) => inner.x >= outer.x && inner.y >= outer.y
+    && inner.x + inner.w <= outer.x + outer.w
+    && inner.y + inner.h <= outer.y + outer.h;
+
+  for (let y = 0; y < H - 1; y++) {
+    for (let x = 0; x < W - 1; x++) {
+      const i = y * W + x;
+      const a = data[i];
+      const b = data[i + 1];
+      if (!a || !b || a === b) continue;
+      if (data[i + W] !== b || data[i + W + 1] !== a) continue;
+      if (isSolid(a) || isSolid(b) || isHazard(a) || isHazard(b)) continue;
+
+      let w = 0;
+      while (x + w < W && data[i + w] === ((w & 1) ? b : a)) w++;
+      if (w < 4) continue;
+
+      let h = 0;
+      grow: while (y + h < H) {
+        for (let dx = 0; dx < w; dx++) {
+          const expected = ((dx + h) & 1) ? b : a;
+          if (data[(y + h) * W + x + dx] !== expected) break grow;
+        }
+        h++;
+      }
+      if (h < 4) continue;
+
+      const rect = { x, y, w, h };
+      if (boards.some((board) => contains(board, rect))) continue;
+      for (let j = boards.length - 1; j >= 0; j--) {
+        if (contains(rect, boards[j])) boards.splice(j, 1);
+      }
+      boards.push(rect);
+    }
+  }
+  return boards;
+}
+
+function chessboardAtCell(cx, cy) {
+  return world.chessboards.find((board) => cx >= board.x && cx < board.x + board.w
+    && cy >= board.y && cy < board.y + board.h) || null;
+}
+
+function playerChessboard() {
+  const cell = playerCell();
+  return chessboardAtCell(cell.x, cell.y);
+}
+
+// Eight exact knight moves. WASD and the arrows each provide one of the two
+// L orientations for every compass direction, so all eight jumps are reachable
+// with the keys the game already uses.
+const KNIGHT_MOVES = {
+  w: [-1, -2],
+  arrowup: [1, -2],
+  d: [2, -1],
+  arrowright: [2, 1],
+  s: [1, 2],
+  arrowdown: [-1, 2],
+  a: [-2, 1],
+  arrowleft: [-2, -1],
+};
+
+function canKnightLand(cx, cy) {
+  if (cx < 0 || cy < 0 || cx >= world.width || cy >= world.height) return false;
+  if (world.solid[cy * world.width + cx] === 1) return false;
+  return itemAtCell(cx, cy) === null;
+}
+
+function knightDestinations() {
+  if (!playerChessboard()) return [];
+  const cell = playerCell();
+  const out = [];
+  for (const [key, [dx, dy]] of Object.entries(KNIGHT_MOVES)) {
+    const x = cell.x + dx;
+    const y = cell.y + dy;
+    if (canKnightLand(x, y)) out.push({ key, x, y });
+  }
+  return out;
+}
+
+function jumpKnight(key) {
+  if (!playerChessboard()) return false;
+  const move = KNIGHT_MOVES[key];
+  if (!move) return false;
+  const cell = playerCell();
+  const x = cell.x + move[0];
+  const y = cell.y + move[1];
+  if (!canKnightLand(x, y)) return false;
+  player.x = x * CELL + (CELL - PLAYER_W) / 2;
+  player.y = y * CELL + (CELL - PLAYER_H) / 2;
+  player.vx = 0;
+  player.vy = 0;
+  if (Math.abs(move[0]) > Math.abs(move[1])) {
+    anim.facing = move[0] < 0 ? "left" : "right";
+  } else {
+    anim.facing = move[1] < 0 ? "up" : "down";
+  }
+  updatePlates();
+  return true;
 }
 
 // ------------------------------------------------------------ pressure plates
@@ -435,10 +731,22 @@ function plateTouchesPlayer(plate) {
       && player.y < top + CELL && player.y + PLAYER_H > top;
 }
 
+function plateWeight(plate) {
+  let weight = 0;
+  if (plateTouchesPlayer(plate)) {
+    weight += PLAYER_WEIGHT;
+    if (heldItem) weight += heldItem.weight;
+  }
+  for (const item of world.items) {
+    if (item.x === plate.x && item.y === plate.y) weight += item.weight;
+  }
+  return weight;
+}
+
 function updatePlates() {
   let changed = false;
   for (const plate of world.plates) {
-    const pressed = plateTouchesPlayer(plate);
+    const pressed = plateWeight(plate) >= plate.minWeight;
     if (pressed === plate.pressed) continue;
     plate.pressed = pressed;
     if (pressed) {
@@ -544,6 +852,7 @@ function hurtPlayer(source) {
   health.invuln = DAMAGE_INVULN;
   health.flash = DAMAGE_FLASH;
   if (health.current <= 0) {
+    dropHeldItemAtPlayer();
     player.x = world.spawn.x;
     player.y = world.spawn.y;
     player.vx = 0;
@@ -622,6 +931,46 @@ function drawLayerRange(layer, x0, y0, x1, y1) {
       if (tile) drawTile(tile, cx * CELL, cy * CELL, layer.rot[i]);
     }
   }
+}
+
+function drawItems(x0, y0, x1, y1) {
+  for (const item of world.items) {
+    if (item.x < x0 || item.x > x1 || item.y < y0 || item.y > y1) continue;
+    const tile = tiles.get(item.tile);
+    if (tile) drawTile(tile, item.x * CELL, item.y * CELL, 0);
+  }
+}
+
+// Legal knight jumps glow on the board while the player is standing on it.
+function drawKnightMoves(x0, y0, x1, y1) {
+  const destinations = knightDestinations();
+  if (!destinations.length) return;
+  ctx.save();
+  ctx.lineWidth = 1;
+  for (const { x, y } of destinations) {
+    if (x < x0 || x > x1 || y < y0 || y > y1) continue;
+    const px = x * CELL;
+    const py = y * CELL;
+    ctx.fillStyle = "rgba(255, 207, 110, 0.16)";
+    ctx.fillRect(px + 1, py + 1, CELL - 2, CELL - 2);
+    ctx.strokeStyle = "rgba(255, 207, 110, 0.75)";
+    ctx.setLineDash([3, 2]);
+    ctx.strokeRect(px + 2.5, py + 2.5, CELL - 5, CELL - 5);
+    ctx.setLineDash([]);
+    ctx.fillStyle = "rgba(255, 226, 145, 0.95)";
+    ctx.beginPath();
+    ctx.arc(px + CELL / 2, py + CELL / 2, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawHeldItem() {
+  if (!heldItem) return;
+  const tile = tiles.get(heldItem.tile);
+  if (!tile) return;
+  const bob = Math.sin(anim.time * 6) * 0.8;
+  drawTile(tile, player.x + PLAYER_W / 2 - CELL / 2, player.y - CELL + 1 + bob, 0);
 }
 
 // Pressure plate markers sit on top of every layer (under darkness): a cool
@@ -927,6 +1276,323 @@ function drawDamageFlash() {
   ctx.restore();
 }
 
+// ----------------------------------------------------------------- HUD
+
+// Built-in 5x7 pixel font: every glyph is 7 rows of 5 cells. Kept in code so
+// the HUD has no external font dependency and stays crisp at any scale.
+const HUD_FONT = {
+  "A": [".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"],
+  "B": ["####.", "#...#", "#...#", "####.", "#...#", "#...#", "####."],
+  "C": [".###.", "#...#", "#....", "#....", "#....", "#...#", ".###."],
+  "D": ["####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####."],
+  "E": ["#####", "#....", "#....", "####.", "#....", "#....", "#####"],
+  "F": ["#####", "#....", "#....", "####.", "#....", "#....", "#...."],
+  "G": [".###.", "#...#", "#....", "#.###", "#...#", "#...#", ".###."],
+  "H": ["#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"],
+  "I": [" ### ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", " ### "],
+  "J": ["..###", "...#.", "...#.", "...#.", "...#.", "#..#.", ".##.."],
+  "K": ["#...#", "#..#.", "#.#..", "##...", "#.#..", "#..#.", "#...#"],
+  "L": ["#....", "#....", "#....", "#....", "#....", "#....", "#####"],
+  "M": ["#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#", "#...#"],
+  "N": ["#...#", "##..#", "#.#.#", "#.#.#", "#..##", "#...#", "#...#"],
+  "O": [".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
+  "P": ["####.", "#...#", "#...#", "####.", "#....", "#....", "#...."],
+  "Q": [".###.", "#...#", "#...#", "#...#", "#.#.#", "#..#.", ".##.#"],
+  "R": ["####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#"],
+  "S": [".####", "#....", "#....", ".###.", "....#", "....#", "####."],
+  "T": ["#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."],
+  "U": ["#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
+  "V": ["#...#", "#...#", "#...#", "#...#", "#...#", ".#.#.", "..#.."],
+  "W": ["#...#", "#...#", "#...#", "#.#.#", "#.#.#", "#.#.#", ".#.#."],
+  "X": ["#...#", "#...#", ".#.#.", "..#..", ".#.#.", "#...#", "#...#"],
+  "Y": ["#...#", "#...#", ".#.#.", "..#..", "..#..", "..#..", "..#.."],
+  "Z": ["#####", "....#", "...#.", "..#..", ".#...", "#....", "#####"],
+  "0": [".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###."],
+  "1": ["..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."],
+  "2": [".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####"],
+  "3": ["####.", "....#", "....#", ".###.", "....#", "....#", "####."],
+  "4": ["...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."],
+  "5": ["#####", "#....", "####.", "....#", "....#", "#...#", ".###."],
+  "6": [".###.", "#....", "#....", "####.", "#...#", "#...#", ".###."],
+  "7": ["#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#..."],
+  "8": [".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."],
+  "9": [".###.", "#...#", "#...#", ".####", "....#", "....#", ".###."],
+  " ": [".....", ".....", ".....", ".....", ".....", ".....", "....."],
+  ".": [".....", ".....", ".....", ".....", ".....", "..#..", "..#.."],
+  ",": [".....", ".....", ".....", ".....", ".....", "..#..", ".#..."],
+  ":": [".....", ".....", "..#..", "..#..", ".....", "..#..", "..#.."],
+  ";": [".....", ".....", "..#..", "..#..", ".....", "..#..", ".#..."],
+  "-": [".....", ".....", ".....", ".###.", ".....", ".....", "....."],
+  "+": [".....", ".....", "..#..", ".###.", "..#..", ".....", "....."],
+  "/": ["....#", "....#", "...#.", "..#..", ".#...", "#....", "#...."],
+  "=": [".....", ".....", ".###.", ".....", ".###.", ".....", "....."],
+  "'": ["..#..", "..#..", ".....", ".....", ".....", ".....", "....."],
+  "!": ["..#..", "..#..", "..#..", "..#..", "..#..", ".....", "..#.."],
+  "?": [".###.", "#...#", "....#", "...#.", "..#..", ".....", "..#.."],
+  "(": ["...#.", "..#..", ".#...", ".#...", ".#...", "..#..", "...#."],
+  ")": [".#...", "..#..", "...#.", "...#.", "...#.", "..#..", ".#..."],
+  "·": [".....", ".....", ".....", "..#..", "..#..", ".....", "....."],
+  "…": [".....", ".....", ".....", ".....", ".....", ".....", "#.#.#"],
+  "_": [".....", ".....", ".....", ".....", ".....", ".....", "#####"],
+  "#": [".....", ".#.#.", "#####", ".#.#.", "#####", ".#.#.", "....."],
+  "&": [".##..", "#..#.", "#.#..", ".#...", "#.#.#", "#..#.", ".##.#"],
+  "*": [".....", "..#..", "#.#.#", ".###.", "#.#.#", "..#..", "....."],
+  "%": ["##..#", "##.#.", "...#.", "..#..", ".#...", "#.##.", "#..##"],
+  "\"": [".#.#.", ".#.#.", ".....", ".....", ".....", ".....", "....."],
+  "|": ["..#..", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."],
+};
+const HUD_COLORS = {
+  text: "#f4ead2",
+  muted: "#9fb2d6",
+  gold: "#ffcf6e",
+  shadow: "#05070d",
+  flash: "#ffe08a",
+};
+
+function normalizeHudText(text) {
+  return String(text ?? "")
+    .toUpperCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201c\u201d]/g, "\"")
+    .replace(/[\u2013\u2014]/g, "-")
+    .replace(/\u00d7/g, "X")
+    .replace(/[\u2022\u00b7\u2219]/g, "·")
+    .replace(/\u2026/g, "…")
+    .replace(/\s+/g, " ");
+}
+
+function hudTextWidth(text) {
+  const count = Array.from(normalizeHudText(text)).length;
+  return count ? count * 6 - 1 : 0;
+}
+
+function fitHudText(text, maxWidth = Infinity) {
+  const value = normalizeHudText(text);
+  const chars = Array.from(value);
+  if (!chars.length || maxWidth === Infinity) return value;
+  if (chars.length * 6 - 1 <= maxWidth) return value;
+  const maxChars = Math.floor((maxWidth + 1) / 6);
+  if (maxChars <= 0) return "";
+  if (maxChars <= 2) return chars.slice(0, maxChars).join("");
+  return chars.slice(0, maxChars - 1).join("") + "…";
+}
+
+function drawHudTextRaw(text, x, y, color) {
+  const c = hudCtx;
+  c.fillStyle = color;
+  let cursor = x;
+  for (const ch of text) {
+    const glyph = HUD_FONT[ch] || HUD_FONT["?"];
+    for (let row = 0; row < 7; row++) {
+      const line = glyph[row];
+      let col = 0;
+      while (col < 5) {
+        if (line[col] !== "#") { col++; continue; }
+        let end = col + 1;
+        while (end < 5 && line[end] === "#") end++;
+        c.fillRect(cursor + col, y + row, end - col, 1);
+        col = end;
+      }
+    }
+    cursor += 6;
+  }
+}
+
+function drawHudText(text, x, y, color, maxWidth = Infinity, align = "left") {
+  const fitted = fitHudText(text, maxWidth);
+  if (!fitted) return 0;
+  const width = hudTextWidth(fitted);
+  const startX = align === "right" ? x - width : x;
+  drawHudTextRaw(fitted, startX + 1, y + 1, HUD_COLORS.shadow);
+  drawHudTextRaw(fitted, startX, y, color);
+  return width;
+}
+
+function drawHudAtlasTile(id, dx, dy) {
+  const tile = tiles.get(id);
+  if (!tile) return;
+  const [sx, sy, sw, sh] = tile.rect;
+  hudCtx.drawImage(sheet, sx, sy, sw, sh, dx, dy, sw, sh);
+}
+
+function drawHudSprite(tile, dx, dy) {
+  if (!tile) return;
+  const [sx, sy, sw, sh] = tile.rect;
+  hudCtx.drawImage(sheet, sx, sy, sw, sh, dx, dy, sw, sh);
+}
+
+// 9-slice the 16px HUD panel tile so borders keep their exact pixels at any
+// width while the interior stretches.
+function drawHudPanel(x, y, w, h) {
+  if (w < 4 || h < 4) return;
+  const tile = tiles.get(HUD_TILE.panel);
+  if (!tile) {
+    hudCtx.fillStyle = "#121a2b";
+    hudCtx.fillRect(x, y, w, h);
+    return;
+  }
+  const c = hudCtx;
+  const [ax, ay] = tile.rect;
+  const s = 16;
+  const b = 2;
+  const sm = s - b * 2;
+  const mw = w - b * 2;
+  const mh = h - b * 2;
+  c.drawImage(sheet, ax, ay, b, b, x, y, b, b);
+  c.drawImage(sheet, ax + s - b, ay, b, b, x + w - b, y, b, b);
+  c.drawImage(sheet, ax, ay + s - b, b, b, x, y + h - b, b, b);
+  c.drawImage(sheet, ax + s - b, ay + s - b, b, b, x + w - b, y + h - b, b, b);
+  c.drawImage(sheet, ax + b, ay, sm, b, x + b, y, mw, b);
+  c.drawImage(sheet, ax + b, ay + s - b, sm, b, x + b, y + h - b, mw, b);
+  c.drawImage(sheet, ax, ay + b, b, sm, x, y + b, b, mh);
+  c.drawImage(sheet, ax + s - b, ay + b, b, sm, x + w - b, y + b, b, mh);
+  c.drawImage(sheet, ax + b, ay + b, sm, sm, x + b, y + b, mw, mh);
+}
+
+function resizeHud() {
+  if (!hudCanvas || !hudCtx) return;
+  const dpr = viewport.dpr;
+  const cssUnit = viewport.w >= 1700 ? 4 : viewport.w >= 900 ? 3 : 2;
+  hudScale = Math.max(1, Math.floor(cssUnit * dpr));
+  hudCanvas.width = Math.max(1, Math.floor(viewport.w * dpr));
+  hudCanvas.height = Math.max(1, HUD_HEIGHT * hudScale);
+  hudCanvas.style.width = viewport.w + "px";
+  hudCanvas.style.height = (HUD_HEIGHT * hudScale / dpr) + "px";
+  hudViewW = Math.floor(hudCanvas.width / hudScale);
+  hudCtx.imageSmoothingEnabled = false;
+}
+
+function drawHud() {
+  if (!hudCtx || !hudViewW || !sheet.complete) return;
+  const c = hudCtx;
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.clearRect(0, 0, hudCanvas.width, hudCanvas.height);
+  c.imageSmoothingEnabled = false;
+  c.setTransform(hudScale, 0, 0, hudScale, 0, 0);
+
+  const W = hudViewW;
+  const margin = W >= 420 ? 4 : W >= 210 ? 3 : 2;
+  const gap = margin;
+  const panelY = 4;
+  const panelH = 22;
+  const heartsW = W < 200 ? 48 : 52;
+  const heartsX = margin;
+
+  // Hearts panel.
+  drawHudPanel(heartsX, panelY, heartsW, panelH);
+  const heartSpan = 16 + 14 * (MAX_HEALTH - 1);
+  const heartX = heartsX + Math.floor((heartsW - heartSpan) / 2);
+  const shake = health.flash > 0
+    ? (Math.floor(anim.time * 60) % 2 === 0 ? -1 : 1)
+    : 0;
+  const lowHealthBob = health.current === 1 && Math.floor(anim.time * 5) % 2 === 0
+    ? 1 : 0;
+  for (let i = 0; i < MAX_HEALTH; i++) {
+    const remaining = health.current - i;
+    const id = remaining >= 1 ? HUD_TILE.heartFull
+      : remaining >= 0.5 ? HUD_TILE.heartHalf
+      : HUD_TILE.heartEmpty;
+    drawHudAtlasTile(id, heartX + i * 14 + shake, panelY + 3 - lowHealthBob);
+  }
+
+  const available = W - margin * 2 - heartsW - gap * 2;
+  if (available < 55) return; // extremely narrow: keep the hearts readable
+
+  // Item panel: fixed 16px slot + text columns. At narrow widths the text
+  // budget shrinks so the right-hand info panel keeps enough room for its title.
+  const fullBudget = 65;
+  const infoMinW = Math.min(76, Math.ceil(available * 0.52));
+  let itemBudget = Math.min(fullBudget, available - infoMinW - 26);
+  itemBudget = Math.max(29, itemBudget);
+  const itemW = itemBudget + 26;
+  const infoW = Math.max(0, available - itemW);
+
+  const itemX = heartsX + heartsW + gap;
+  const slotX = itemX + 3;
+  const slotY = panelY + 3;
+  drawHudPanel(itemX, panelY, itemW, panelH);
+  drawHudAtlasTile(HUD_TILE.slot, slotX, slotY);
+
+  let line1;
+  let line2;
+  let line1Color = HUD_COLORS.muted;
+  let line2Color = HUD_COLORS.text;
+  const heldTile = heldItem ? tiles.get(heldItem.tile) : null;
+  const rawName = heldItem ? (heldTile?.name || "Item").toUpperCase() : "";
+
+  if (heldItem) {
+    if (itemBudget >= 47) {
+      line1 = "HOLDING";
+      const pretty = `${rawName} · WT ${heldItem.weight}`;
+      const compact = `${rawName} WT${heldItem.weight}`;
+      if (hudTextWidth(pretty) <= itemBudget) {
+        line2 = pretty;
+      } else if (hudTextWidth(compact) <= itemBudget) {
+        line2 = compact;
+      } else {
+        // Keep the weight visible while shortening a long item name.
+        const suffix = `WT${heldItem.weight}`;
+        const totalChars = Math.floor((itemBudget + 1) / 6);
+        const nameChars = totalChars - suffix.length - 1;
+        const chars = Array.from(rawName);
+        let shortName;
+        if (chars.length <= nameChars) shortName = rawName;
+        else if (nameChars >= 3) shortName = chars.slice(0, nameChars - 1).join("") + "…";
+        else shortName = chars.slice(0, Math.max(0, nameChars)).join("");
+        line2 = shortName ? `${shortName} ${suffix}` : suffix;
+      }
+      line1Color = HUD_COLORS.muted;
+      line2Color = HUD_COLORS.text;
+    } else {
+      line1 = rawName;
+      line2 = `WT ${heldItem.weight}`;
+      line1Color = HUD_COLORS.text;
+      line2Color = HUD_COLORS.muted;
+    }
+    if (hudItemFlash > 0) line1Color = HUD_COLORS.gold;
+    if (heldTile) drawHudSprite(heldTile, slotX, slotY);
+    else drawHudAtlasTile(HUD_TILE.emptyHand, slotX, slotY);
+  } else {
+    line1 = "HANDS";
+    line2 = "EMPTY";
+    if (hudItemFlash > 0) line1Color = HUD_COLORS.gold;
+    drawHudAtlasTile(HUD_TILE.emptyHand, slotX, slotY);
+  }
+
+  if (hudItemFlash > 0) {
+    c.globalAlpha = Math.min(1, hudItemFlash);
+    c.fillStyle = HUD_COLORS.flash;
+    c.fillRect(slotX + 1, slotY + 1, 14, 1);
+    c.fillRect(slotX + 1, slotY + 14, 14, 1);
+    c.fillRect(slotX + 1, slotY + 2, 1, 12);
+    c.fillRect(slotX + 14, slotY + 2, 1, 12);
+    c.globalAlpha = 1;
+  }
+
+  const itemTextX = itemX + 23;
+  drawHudText(line1, itemTextX, panelY + 3, line1Color, itemBudget, "left");
+  drawHudText(line2, itemTextX, panelY + 12, line2Color, itemBudget, "left");
+
+  // Right info panel: level title + the longest controls hint that fits.
+  if (infoW >= 12) {
+    const infoX = itemX + itemW + gap;
+    drawHudPanel(infoX, panelY, infoW, panelH);
+    const maxTextW = infoW - 6;
+    if (maxTextW >= 5) {
+      const textRight = infoX + infoW - 3;
+      drawHudText(hudTitle, textRight, panelY + 3, HUD_COLORS.text, maxTextW, "right");
+      let hint = "";
+      const hints = playerChessboard() ? HUD_KNIGHT_HINTS : HUD_HINTS;
+      for (const candidate of hints) {
+        if (hudTextWidth(candidate) <= maxTextW) { hint = candidate; break; }
+      }
+      if (hint) {
+        drawHudText(hint, textRight, panelY + 12, HUD_COLORS.muted, maxTextW, "right");
+      }
+    }
+  }
+}
+
 function render() {
   const { w, h, dpr } = viewport;
   ctx.imageSmoothingEnabled = false;
@@ -953,9 +1619,11 @@ function render() {
     drawLayerRange(world.layers.get(world.layerOrder[li]), x0, y0, x1, y1);
   }
 
-  // Pressure plate markers belong to the floor: draw them before the player
-  // so the character walks over a plate instead of being covered by it.
+  // Pressure plate markers and loose items belong to the floor: draw them
+  // before the player so the character walks over them instead of being covered.
   drawPlates(x0, y0, x1, y1);
+  drawItems(x0, y0, x1, y1);
+  drawKnightMoves(x0, y0, x1, y1);
 
   // …then the player (LPC sprite anchored by its shadow to the feet box)…
   const sprite = currentSprite();
@@ -974,9 +1642,13 @@ function render() {
     drawLayerRange(world.layers.get(world.layerOrder[li]), x0, y0, x1, y1);
   }
 
+  // A carried item rides above the player's head, over the map.
+  drawHeldItem();
+
   // Darkness/lighting, then the red damage flash on top.
   renderDarkness(snapX, snapY, scale);
   drawDamageFlash();
+  drawHud();
 }
 
 // Capped lead applied to the aim point in the direction of travel.
@@ -1026,6 +1698,7 @@ function clampToLevel(map, viewW, viewH) {
 
 function updateHudLevel() {
   const map = world.maps[activeLevel];
+  hudTitle = map ? (map.title || "untitled") : "loading…";
   document.getElementById("world-title").textContent = map
     ? `${activeLevel + 1}/${world.maps.length} · ${map.title || "untitled"}`
     : "loading…";
@@ -1093,6 +1766,7 @@ function resize() {
   canvas.style.width = viewport.w + "px";
   canvas.style.height = viewport.h + "px";
   ctx.imageSmoothingEnabled = false;
+  resizeHud();
   // Keep the active level fitted after a window resize.
   if (activeLevel !== -1) camera.zoomTarget = fitZoomFor(world.maps[activeLevel]);
 }
@@ -1105,20 +1779,28 @@ function frame(time) {
   const dt = Math.min((time - lastTime) / 1000, 0.05);
   lastTime = time;
 
+  const onChessboard = playerChessboard() !== null;
   let dx = 0;
   let dy = 0;
-  if (keys.has("arrowleft") || keys.has("a")) dx -= 1;
-  if (keys.has("arrowright") || keys.has("d")) dx += 1;
-  if (keys.has("arrowup") || keys.has("w")) dy -= 1;
-  if (keys.has("arrowdown") || keys.has("s")) dy += 1;
-  if (dx && dy) {
-    const inv = Math.SQRT1_2;
-    dx *= inv;
-    dy *= inv;
+  if (onChessboard) {
+    // Movement on a chessboard is turn-based: each keypress is one knight
+    // jump. Held movement keys must not slide the player across squares.
+    keys.clear();
+  } else {
+    if (keys.has("arrowleft") || keys.has("a")) dx -= 1;
+    if (keys.has("arrowright") || keys.has("d")) dx += 1;
+    if (keys.has("arrowup") || keys.has("w")) dy -= 1;
+    if (keys.has("arrowdown") || keys.has("s")) dy += 1;
+    if (dx && dy) {
+      const inv = Math.SQRT1_2;
+      dx *= inv;
+      dy *= inv;
+    }
   }
   const oldX = player.x;
   const oldY = player.y;
-  movePlayer(dx * PLAYER_SPEED * dt, dy * PLAYER_SPEED * dt);
+  const carryScale = heldItem ? 1 / (1 + heldItem.weight * CARRY_SPEED_PENALTY) : 1;
+  movePlayer(dx * PLAYER_SPEED * carryScale * dt, dy * PLAYER_SPEED * carryScale * dt);
   updatePlates();
   updateHazards(dt);
   if (dt > 0) {
@@ -1137,6 +1819,7 @@ function frame(time) {
     }
   }
   anim.time += dt;
+  if (hudItemFlash > 0) hudItemFlash = Math.max(0, hudItemFlash - dt * 4);
 
   updateTorchLight(dt);
   updateEmbers(dt);
@@ -1145,17 +1828,51 @@ function frame(time) {
   requestAnimationFrame(frame);
 }
 
+// Physical key -> game action. Prefer event.code so WASD/E and zoom keys keep
+// working with non-Latin or alternative OS keyboard layouts.
+const KEY_CODE_ACTIONS = {
+  KeyW: "w",
+  KeyA: "a",
+  KeyS: "s",
+  KeyD: "d",
+  KeyE: "e",
+  Digit1: "1",
+  Numpad1: "1",
+  Space: " ",
+  ArrowLeft: "arrowleft",
+  ArrowRight: "arrowright",
+  ArrowUp: "arrowup",
+  ArrowDown: "arrowdown",
+  Equal: "+",
+  NumpadAdd: "+",
+  Minus: "-",
+  NumpadSubtract: "-",
+};
+
+function keyAction(event) {
+  return KEY_CODE_ACTIONS[event.code] || String(event.key || "").toLowerCase();
+}
+
 window.addEventListener("keydown", (event) => {
-  const key = event.key.toLowerCase();
+  const key = keyAction(event);
   if (["arrowleft", "arrowright", "arrowup", "arrowdown", " "].includes(key)) event.preventDefault();
   if (key === "+" || key === "=") setZoom(1);
   if (key === "-" || key === "_") setZoom(-1);
   // Torch toggle: ignore auto-repeat so holding 1 doesn't flicker it.
-  if ((event.code === "Digit1" || key === "1") && !event.repeat) toggleTorch();
+  if ((event.code === "Digit1" || event.code === "Numpad1" || key === "1") && !event.repeat) toggleTorch();
+  if ((key === "e" || key === " " || event.code === "Space") && !event.repeat) {
+    event.preventDefault();
+    interactItem();
+  }
+  if (KNIGHT_MOVES[key] && playerChessboard()) {
+    event.preventDefault();
+    if (!event.repeat) jumpKnight(key);
+    return;
+  }
   keys.add(key);
 });
 
-window.addEventListener("keyup", (event) => keys.delete(event.key.toLowerCase()));
+window.addEventListener("keyup", (event) => keys.delete(keyAction(event)));
 window.addEventListener("blur", () => keys.clear());
 window.addEventListener("resize", resize);
 
@@ -1202,6 +1919,7 @@ async function start() {
   recenter = false;
   updateHudLevel();
   updateHudHealth();
+  updateHudCarry();
 
   requestAnimationFrame((time) => {
     lastTime = time;
