@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#202431">
+  <title>Tilework — Dungeon level editor</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="assets/tiles.js" defer></script>
+  <script src="editor.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><div><h1>Tilework</h1><span>Dungeon level editor</span></div></div>
+    <div class="project"><label for="level-name">Level name</label><input id="level-name" maxlength="80" autocomplete="off" spellcheck="false"></div>
+    <div class="actions">
+      <button id="new-level">New level</button>
+      <button id="import-level">Open JSON</button>
+      <button id="save-level" class="primary">Save JSON</button>
+      <input id="level-file" type="file" accept=".json,application/json" hidden>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="palette panel" aria-labelledby="palette-title">
+      <div class="panel-head"><h2 id="palette-title">Tileset</h2><span class="muted" id="tile-count"></span></div>
+      <div class="palette-filter">
+        <label for="tileset-group">Collection</label>
+        <select id="tileset-group"></select>
+        <input id="tile-search" type="search" placeholder="Find a tile…" aria-label="Find a tile">
+      </div>
+      <div id="tile-list" class="tile-list" aria-label="Tiles"></div>
+      <details class="atlas-links">
+        <summary>Source &amp; downloads</summary>
+        <p>Includes original paths, bushes, and fire sprites alongside tiles from the Cave Noire dungeon sheet ripped by Jaffacakelover.</p>
+        <a href="assets/tiles.png" download>Tile atlas PNG</a>
+        <button id="save-atlas" class="link-button">Atlas coordinates JSON</button>
+      </details>
+    </aside>
+
+    <section class="editor panel" aria-labelledby="editor-title">
+      <header class="editor-head">
+        <div class="panel-head"><h2 id="editor-title">Map</h2><span id="map-size" class="readout"></span></div>
+        <div class="editor-actions">
+          <button id="undo" title="Undo (Ctrl/⌘ Z)" aria-label="Undo">↶</button>
+          <button id="redo" title="Redo (Ctrl/⌘ Shift Z)" aria-label="Redo">↷</button>
+          <button id="grid-toggle" aria-pressed="true" title="Toggle grid (G)">Grid</button>
+          <button id="save-png">Export PNG</button>
+        </div>
+      </header>
+      <div class="toolbar" role="group" aria-label="Editing tools">
+        <button data-tool="paint" aria-pressed="true" title="Brush (B)"><span aria-hidden="true">✎</span> Brush</button>
+        <button data-tool="erase" aria-pressed="false" title="Erase (E)"><span aria-hidden="true">◇</span> Erase</button>
+        <button data-tool="fill" aria-pressed="false" title="Fill (F)"><span aria-hidden="true">▨</span> Fill</button>
+        <button data-tool="pick" aria-pressed="false" title="Pick tile (I)"><span aria-hidden="true">⊹</span> Pick</button>
+      </div>
+      <div class="viewport" id="viewport">
+        <div class="board-wrap">
+          <div class="column-ruler" id="column-ruler" aria-hidden="true"></div>
+          <div class="row-ruler" id="row-ruler" aria-hidden="true"></div>
+          <div class="board" id="board">
+            <canvas id="map" tabindex="0" aria-label="Level map. Use arrow keys to move the cursor and Space to use the active tool."></canvas>
+            <div class="grid" id="grid" aria-hidden="true"></div>
+            <div class="cursor" id="cursor" aria-hidden="true" hidden></div>
+          </div>
+        </div>
+      </div>
+      <footer class="statusbar">
+        <div class="status-detail"><span id="position" class="readout">X — &nbsp; Y —</span><span id="notice" role="status">Drag to paint</span></div>
+        <div class="zoom" role="group" aria-label="Map zoom">
+          <button id="zoom-out" aria-label="Zoom out">−</button><output id="zoom-label"></output><button id="zoom-in" aria-label="Zoom in">+</button><button id="zoom-fit" title="Fit map to view">Fit</button>
+        </div>
+      </footer>
+    </section>
+
+    <aside class="inspector panel" aria-labelledby="inspector-title">
+      <div class="panel-head"><h2 id="inspector-title">Inspector</h2></div>
+      <section class="inspector-section">
+        <h3>Selected tile</h3>
+        <div class="selected-tile">
+          <canvas id="tile-preview" width="64" height="64" aria-hidden="true"></canvas>
+          <div><strong id="selected-name"></strong><small id="selected-meta"></small></div>
+        </div>
+        <div class="rotation-controls" role="group" aria-label="Selected tile rotation">
+          <button id="rotate-left" title="Rotate brush counterclockwise">↶ 90°</button>
+          <button id="rotate-right" title="Rotate brush clockwise">↷ 90°</button>
+          <button id="reset-rotation">Reset</button>
+        </div>
+      </section>
+      <section class="inspector-section">
+        <h3>Layers</h3>
+        <p id="layer-order" class="layer-hint"></p>
+        <div id="layers" class="layers" role="list" aria-label="Tilemap layers"></div>
+        <label class="layer-name-field" for="layer-name">Layer name
+          <input id="layer-name" maxlength="40" autocomplete="off">
+        </label>
+        <div class="layer-actions">
+          <button id="add-layer">Add layer</button>
+          <button id="rename-layer">Rename active</button>
+          <button id="delete-layer">Delete active</button>
+        </div>
+      </section>
+      <section class="inspector-section">
+        <h3>Map size</h3>
+        <form id="resize-form" class="size-form">
+          <label>Columns<input name="width" type="number" min="1" max="128" required></label>
+          <label>Rows<input name="height" type="number" min="1" max="128" required></label>
+          <button>Resize map</button>
+        </form>
+      </section>
+      <details class="shortcuts">
+        <summary>Keyboard shortcuts</summary>
+        <dl><dt>Brush / Erase</dt><dd><kbd>B</kbd> <kbd>E</kbd></dd><dt>Fill / Pick</dt><dd><kbd>F</kbd> <kbd>I</kbd></dd><dt>Rotate brush</dt><dd><kbd>R</kbd></dd><dt>Toggle grid</dt><dd><kbd>G</kbd></dd><dt>Undo</dt><dd><kbd>Ctrl/⌘ Z</kbd></dd><dt>Redo</dt><dd><kbd>Ctrl/⌘ Shift Z</kbd></dd></dl>
+      </details>
+    </aside>
+  </main>
+
+  <dialog id="new-dialog">
+    <form id="new-form">
+      <h2>New level</h2>
+      <label>Level name<input name="title" value="Untitled level" maxlength="80" required></label>
+      <div class="size-form">
+        <label>Columns<input name="width" type="number" min="1" max="128" value="20" required></label>
+        <label>Rows<input name="height" type="number" min="1" max="128" value="14" required></label>
+      </div>
+      <p>Download the current level first if you want to keep a copy.</p>
+      <div class="dialog-actions"><button id="cancel-new" type="button">Cancel</button><button class="primary">Create level</button></div>
+    </form>
+  </dialog>
+</body>
+</html>
