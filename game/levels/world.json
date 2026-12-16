@@ -1,15 +1,5 @@
 [
   {
-    "file": "room-chess.json",
-    "x": 1536,
-    "y": 0,
-    "dark": true,
-    "spawn": [
-      1651,
-      211
-    ]
-  },
-  {
     "file": "room-entry.json",
     "x": 0,
     "y": 0,
@@ -24,7 +14,7 @@
     "y": 0
   },
   {
-    "file": "two.json",
+    "file": "test.json",
     "x": 896,
     "y": 0
   },
