@@ -53,6 +53,7 @@
         <button data-tool="erase" aria-pressed="false" title="Erase (E)"><span aria-hidden="true">◇</span> Erase</button>
         <button data-tool="fill" aria-pressed="false" title="Fill (F)"><span aria-hidden="true">▨</span> Fill</button>
         <button data-tool="pick" aria-pressed="false" title="Pick tile (I)"><span aria-hidden="true">⊹</span> Pick</button>
+        <button data-tool="plate" aria-pressed="false" title="Pressure plate (P)"><span aria-hidden="true">◉</span> Plate</button>
       </div>
       <div class="viewport" id="viewport">
         <div class="board-wrap">
@@ -101,6 +102,43 @@
         </div>
       </section>
       <section class="inspector-section">
+        <h3>Pressure plate</h3>
+        <p id="plate-empty" class="plate-hint">Choose the <strong>Plate</strong> tool (<kbd>P</kbd>), then click a cell to add or select a plate on any tile.</p>
+        <div id="plate-editor" class="plate-editor" hidden>
+          <p id="plate-summary" class="plate-hint"></p>
+          <label>Trigger
+            <select id="plate-mode">
+              <option value="hold">Hold while stepped on</option>
+              <option value="toggle">Toggle on each step</option>
+              <option value="once">Once only</option>
+            </select>
+          </label>
+          <label>Action
+            <select id="plate-action">
+              <option value="move">Move tiles</option>
+              <option value="clear">Clear tiles</option>
+              <option value="fill">Fill with tile</option>
+            </select>
+          </label>
+          <label>Target layer<select id="plate-layer"></select></label>
+          <div class="plate-rect">
+            <label>X<input id="plate-x" type="number" min="0" max="127" step="1"></label>
+            <label>Y<input id="plate-y" type="number" min="0" max="127" step="1"></label>
+            <label>W<input id="plate-w" type="number" min="1" max="128" step="1"></label>
+            <label>H<input id="plate-h" type="number" min="1" max="128" step="1"></label>
+          </div>
+          <div id="plate-move-fields" class="plate-rect" hidden>
+            <label>Move X<input id="plate-dx" type="number" min="-128" max="128" step="1"></label>
+            <label>Move Y<input id="plate-dy" type="number" min="-128" max="128" step="1"></label>
+          </div>
+          <div id="plate-fill-fields" hidden>
+            <p id="plate-tile-label" class="plate-hint"></p>
+            <button id="plate-use-tile" type="button">Use selected tile</button>
+          </div>
+          <button id="plate-delete" class="plate-delete" type="button">Remove plate</button>
+        </div>
+      </section>
+      <section class="inspector-section">
         <h3>Map size</h3>
         <form id="resize-form" class="size-form">
           <label>Columns<input name="width" type="number" min="1" max="128" required></label>
@@ -110,7 +148,7 @@
       </section>
       <details class="shortcuts">
         <summary>Keyboard shortcuts</summary>
-        <dl><dt>Brush / Erase</dt><dd><kbd>B</kbd> <kbd>E</kbd></dd><dt>Fill / Pick</dt><dd><kbd>F</kbd> <kbd>I</kbd></dd><dt>Rotate brush</dt><dd><kbd>R</kbd></dd><dt>Toggle grid</dt><dd><kbd>G</kbd></dd><dt>Undo</dt><dd><kbd>Ctrl/⌘ Z</kbd></dd><dt>Redo</dt><dd><kbd>Ctrl/⌘ Shift Z</kbd></dd></dl>
+        <dl><dt>Brush / Erase</dt><dd><kbd>B</kbd> <kbd>E</kbd></dd><dt>Fill / Pick</dt><dd><kbd>F</kbd> <kbd>I</kbd></dd><dt>Pressure plate</dt><dd><kbd>P</kbd></dd><dt>Rotate brush</dt><dd><kbd>R</kbd></dd><dt>Toggle grid</dt><dd><kbd>G</kbd></dd><dt>Undo</dt><dd><kbd>Ctrl/⌘ Z</kbd></dd><dt>Redo</dt><dd><kbd>Ctrl/⌘ Shift Z</kbd></dd></dl>
       </details>
     </aside>
   </main>

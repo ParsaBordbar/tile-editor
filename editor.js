@@ -12,6 +12,8 @@ const storageKey = "tilework.level.v1";
 const undoStack = [];
 const redoStack = [];
 const toolButtons = [...document.querySelectorAll("[data-tool]")];
+const plateModes = new Set(["hold", "toggle", "once"]);
+const actionTypes = new Set(["move", "clear", "fill"]);
 
 const sheet = new Image();
 sheet.src = atlasImageData;
@@ -20,6 +22,7 @@ let level;
 let selected = 1;
 let layer = "Ground";
 let selectedRotation = 0;
+let selectedPlateId = null;
 let tool = "paint";
 let zoom = 2;
 let gridVisible = true;
@@ -39,6 +42,7 @@ function emptyLevel(title, width, height) {
     layerOrder: [...defaultLayerNames],
     layers: Object.fromEntries(defaultLayerNames.map((name) => [name, Array(cells).fill(0)])),
     rotations: Object.fromEntries(defaultLayerNames.map((name) => [name, Array(cells).fill(0)])),
+    plates: [],
   };
 }
 
@@ -82,6 +86,63 @@ function exampleLevel() {
     }
   }));
   return result;
+}
+
+function validatePlates(data, width, height, layerOrder) {
+  if (data.plates === undefined) return [];
+  if (!Array.isArray(data.plates)) throw Error("The file contains invalid pressure plates.");
+  const cell = (value, max) => Number.isInteger(value) && value >= 0 && value < max;
+  const ids = new Set();
+  const cells = new Set();
+  return data.plates.map((plate, index) => {
+    const invalid = () => {
+      throw Error("Pressure plate #" + (index + 1) + " in this file is invalid.");
+    };
+    if (!plate || typeof plate !== "object" || Array.isArray(plate)) invalid();
+    const id = typeof plate.id === "string" && plate.id.trim() ? plate.id : "plate-" + (index + 1);
+    if (ids.has(id)) invalid();
+    ids.add(id);
+    if (!cell(plate.x, width) || !cell(plate.y, height)) invalid();
+    const plateIndex = plate.y * width + plate.x;
+    if (cells.has(plateIndex)) invalid();
+    cells.add(plateIndex);
+    if (!plateModes.has(plate.mode)) invalid();
+    const action = plate.action;
+    if (!action || typeof action !== "object" || Array.isArray(action)) invalid();
+    if (!actionTypes.has(action.type) || !layerOrder.includes(action.layer)) invalid();
+    if (!cell(action.x, width) || !cell(action.y, height)
+        || !Number.isInteger(action.w) || !Number.isInteger(action.h)
+        || action.w < 1 || action.h < 1
+        || action.x + action.w > width || action.y + action.h > height) invalid();
+    if (action.type === "move") {
+      if (!Number.isInteger(action.dx) || !Number.isInteger(action.dy)) invalid();
+      if (action.x + action.dx < 0 || action.y + action.dy < 0
+          || action.x + action.dx + action.w > width
+          || action.y + action.dy + action.h > height) invalid();
+    }
+    if (action.type === "fill") {
+      if (!Number.isInteger(action.tile) || !tiles.has(action.tile)) invalid();
+      if (!Number.isInteger(action.rotation) || action.rotation < 0 || action.rotation > 3) invalid();
+    }
+    return {
+      id,
+      x: plate.x,
+      y: plate.y,
+      mode: plate.mode,
+      action: {
+        type: action.type,
+        layer: action.layer,
+        x: action.x,
+        y: action.y,
+        w: action.w,
+        h: action.h,
+        dx: action.type === "move" ? action.dx : 0,
+        dy: action.type === "move" ? action.dy : 0,
+        tile: action.type === "fill" ? action.tile : 0,
+        rotation: action.type === "fill" ? action.rotation : 0,
+      },
+    };
+  });
 }
 
 function validate(data) {
@@ -137,6 +198,7 @@ function validate(data) {
     layerOrder: [...layerOrder],
     layers,
     rotations,
+    plates: validatePlates(data, data.width, data.height, layerOrder),
   };
 }
 
@@ -164,6 +226,7 @@ function copyLevel() {
     layerOrder: [...level.layerOrder],
     layers: Object.fromEntries(level.layerOrder.map((name) => [name, [...level.layers[name]]])),
     rotations: Object.fromEntries(level.layerOrder.map((name) => [name, [...level.rotations[name]]])),
+    plates: level.plates.map((plate) => ({ ...plate, action: { ...plate.action } })),
   };
 }
 
@@ -194,6 +257,7 @@ function replaceLevel(next, message) {
   finishStroke();
   const previous = copyLevel();
   level = next;
+  selectedPlateId = null;
   remember(previous);
   syncLevel();
   notice(message);
@@ -237,8 +301,52 @@ function drawMap(ctx, names) {
   }
 }
 
+function drawPlateOverlays() {
+  const cell = cellSize;
+  const selectedPlate = findSelectedPlate();
+  for (const plate of level.plates) {
+    const x = plate.x * cell;
+    const y = plate.y * cell;
+    const isSelected = plate === selectedPlate;
+    context.save();
+    context.lineWidth = 1;
+    context.fillStyle = isSelected ? "#ffd4794d" : "#7fd3ff2e";
+    context.strokeStyle = isSelected ? "#ffd479" : "#7fd3ff";
+    context.fillRect(x + 3, y + 3, cell - 6, cell - 6);
+    context.strokeRect(x + 1.5, y + 1.5, cell - 3, cell - 3);
+    context.restore();
+  }
+  if (!selectedPlate) return;
+  const { action } = selectedPlate;
+  const x = action.x * cell;
+  const y = action.y * cell;
+  const w = action.w * cell;
+  const h = action.h * cell;
+  context.save();
+  context.lineWidth = 1;
+  context.setLineDash([4, 3]);
+  context.fillStyle = "#b7a9ff24";
+  context.strokeStyle = "#b7a9ff";
+  context.fillRect(x, y, w, h);
+  context.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+  if (action.type === "move") {
+    const dx = action.dx * cell;
+    const dy = action.dy * cell;
+    context.setLineDash([]);
+    context.strokeStyle = "#7fd3ff";
+    context.strokeRect(x + dx + 0.5, y + dy + 0.5, w - 1, h - 1);
+    context.beginPath();
+    context.moveTo(x + w / 2, y + h / 2);
+    context.lineTo(x + w / 2 + dx, y + h / 2 + dy);
+    context.stroke();
+  }
+  context.restore();
+}
+
 function renderMap() {
-  if (loaded) drawMap(context, level.layerOrder.filter((name) => visible.get(name) !== false));
+  if (!loaded) return;
+  drawMap(context, level.layerOrder.filter((name) => visible.get(name) !== false));
+  drawPlateOverlays();
 }
 
 function updateScale() {
@@ -292,7 +400,9 @@ function syncLevel() {
     if (!visible.has(name)) visible.set(name, true);
   }
   showCursor(null);
+  if (!findSelectedPlate()) selectedPlateId = null;
   renderLayers();
+  renderPlatePanel();
   renderRulers();
   updateScale();
   renderMap();
@@ -356,7 +466,13 @@ function renderPalette() {
 function setTool(next) {
   tool = next;
   for (const button of toolButtons) button.setAttribute("aria-pressed", button.dataset.tool === tool);
-  notice({ paint: "Drag to paint", erase: "Drag to erase", fill: "Click an area to fill it", pick: "Click a tile to sample it" }[next]);
+  notice({
+    paint: "Drag to paint",
+    erase: "Drag to erase",
+    fill: "Click an area to fill it",
+    pick: "Click a tile to sample it",
+    plate: "Click a cell to add or select a pressure plate",
+  }[next]);
 }
 
 function setLayer(next) {
@@ -402,6 +518,114 @@ function renderLayers() {
   $("layer-name").value = layer;
   $("delete-layer").disabled = level.layerOrder.length === 1;
   $("layer-order").textContent = "Top to bottom";
+}
+
+function findSelectedPlate() {
+  return selectedPlateId
+    ? level.plates.find((plate) => plate.id === selectedPlateId) || null
+    : null;
+}
+
+function findPlateAt(x, y) {
+  return level.plates.find((plate) => plate.x === x && plate.y === y) || null;
+}
+
+function nextPlateId() {
+  let number = level.plates.length + 1;
+  while (level.plates.some((plate) => plate.id === "plate-" + number)) number += 1;
+  return "plate-" + number;
+}
+
+function renderPlatePanel() {
+  const plate = findSelectedPlate();
+  $("plate-empty").hidden = !!plate;
+  $("plate-editor").hidden = !plate;
+  if (!plate) return;
+  const { action } = plate;
+  $("plate-summary").textContent = "Cell X " + plate.x + " · Y " + plate.y;
+  $("plate-mode").value = plate.mode;
+  $("plate-action").value = action.type;
+  const layerSelect = $("plate-layer");
+  layerSelect.replaceChildren(...level.layerOrder.map((name) => new Option(name, name)));
+  layerSelect.value = action.layer;
+  const xField = $("plate-x");
+  const yField = $("plate-y");
+  const wField = $("plate-w");
+  const hField = $("plate-h");
+  xField.max = level.width - action.w;
+  yField.max = level.height - action.h;
+  wField.max = level.width - action.x;
+  hField.max = level.height - action.y;
+  xField.value = action.x;
+  yField.value = action.y;
+  wField.value = action.w;
+  hField.value = action.h;
+  $("plate-move-fields").hidden = action.type !== "move";
+  const dxField = $("plate-dx");
+  const dyField = $("plate-dy");
+  dxField.min = -action.x;
+  dxField.max = level.width - action.x - action.w;
+  dyField.min = -action.y;
+  dyField.max = level.height - action.y - action.h;
+  dxField.value = action.dx;
+  dyField.value = action.dy;
+  $("plate-fill-fields").hidden = action.type !== "fill";
+  const tile = tiles.get(action.tile);
+  $("plate-tile-label").textContent = tile
+    ? "Tile: " + tile.name + " (#" + tile.id + ") · " + action.rotation * 90 + "°"
+    : "Choose a tile to place.";
+}
+
+function editPlate(mutator, message) {
+  const plate = findSelectedPlate();
+  if (!plate) return;
+  const previous = copyLevel();
+  mutator(plate);
+  remember(previous);
+  renderPlatePanel();
+  renderMap();
+  if (message) notice(message);
+}
+
+function integerInRange(value, min, max) {
+  const number = Math.round(Number(value));
+  return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : min;
+}
+
+function selectPlateAt(cell) {
+  let plate = findPlateAt(cell.x, cell.y);
+  if (!plate) {
+    const previous = copyLevel();
+    plate = {
+      id: nextPlateId(),
+      x: cell.x,
+      y: cell.y,
+      mode: "toggle",
+      action: {
+        type: "clear",
+        layer,
+        x: cell.x,
+        y: cell.y,
+        w: 1,
+        h: 1,
+        dx: 0,
+        dy: 0,
+        tile: selected,
+        rotation: selectedRotation,
+      },
+    };
+    level.plates.push(plate);
+    selectedPlateId = plate.id;
+    remember(previous);
+    renderPlatePanel();
+    renderMap();
+    notice("Pressure plate added at " + cell.x + ", " + cell.y);
+    return;
+  }
+  selectedPlateId = plate.id;
+  renderPlatePanel();
+  renderMap();
+  notice("Pressure plate selected at " + cell.x + ", " + cell.y);
 }
 
 function addLayer() {
@@ -450,6 +674,9 @@ function renameLayer() {
   level.layerOrder = level.layerOrder.map((entry) => entry === layer ? name : entry);
   level.layers = renamedLayers;
   level.rotations = renamedRotations;
+  level.plates = level.plates.map((plate) => plate.action.layer === layer
+    ? { ...plate, action: { ...plate.action, layer: name } }
+    : plate);
   layer = name;
   remember(previous);
   syncLevel();
@@ -463,6 +690,10 @@ function deleteLayer() {
   level.layerOrder = level.layerOrder.filter((name) => name !== deleted);
   delete level.layers[deleted];
   delete level.rotations[deleted];
+  const fallback = level.layerOrder.at(-1);
+  level.plates = level.plates.map((plate) => plate.action.layer === deleted
+    ? { ...plate, action: { ...plate.action, layer: fallback } }
+    : plate);
   visible.delete(deleted);
   layer = level.layerOrder.at(-1);
   remember(previous);
@@ -610,6 +841,7 @@ function finishStroke() {
 
 function useTool(cell, activeTool, pointerId) {
   if (activeTool === "pick") return pick(cell);
+  if (activeTool === "plate") return selectPlateAt(cell);
   if (!canEdit()) return;
   if (activeTool === "fill") return fill(cell);
   const operation = {
@@ -628,12 +860,28 @@ function useTool(cell, activeTool, pointerId) {
   map.setPointerCapture(pointerId);
 }
 
+function fitPlateToMap(plate, width, height) {
+  const action = { ...plate.action };
+  action.w = Math.max(1, Math.min(action.w, width));
+  action.h = Math.max(1, Math.min(action.h, height));
+  action.x = Math.max(0, Math.min(action.x, width - action.w));
+  action.y = Math.max(0, Math.min(action.y, height - action.h));
+  if (action.type === "move") {
+    action.dx = Math.max(-action.x, Math.min(action.dx, width - action.x - action.w));
+    action.dy = Math.max(-action.y, Math.min(action.dy, height - action.y - action.h));
+  }
+  return { ...plate, action };
+}
+
 function resizeMap(width, height) {
   if (width === level.width && height === level.height) return;
   const next = emptyLevel(level.title, width, height);
   next.layerOrder = [...level.layerOrder];
   next.layers = Object.fromEntries(level.layerOrder.map((name) => [name, Array(width * height).fill(0)]));
   next.rotations = Object.fromEntries(level.layerOrder.map((name) => [name, Array(width * height).fill(0)]));
+  next.plates = level.plates
+    .filter((plate) => plate.x < width && plate.y < height)
+    .map((plate) => fitPlateToMap(plate, width, height));
   for (const name of level.layerOrder) {
     for (let y = 0; y < Math.min(height, level.height); y++) {
       for (let x = 0; x < Math.min(width, level.width); x++) {
@@ -724,6 +972,72 @@ $("reset-rotation").addEventListener("click", () => {
   selectedRotation = 0;
   renderSelection();
   notice("Brush rotation reset");
+});
+
+$("plate-mode").addEventListener("change", (event) => {
+  editPlate((plate) => { plate.mode = event.target.value; }, "Plate trigger updated");
+});
+$("plate-action").addEventListener("change", (event) => {
+  const type = event.target.value;
+  editPlate((plate) => {
+    plate.action.type = type;
+    if (type === "fill" && !tiles.has(plate.action.tile)) {
+      plate.action.tile = selected;
+      plate.action.rotation = selectedRotation;
+    }
+  }, "Plate action updated");
+});
+$("plate-layer").addEventListener("change", (event) => {
+  editPlate((plate) => { plate.action.layer = event.target.value; }, "Plate target layer updated");
+});
+$("plate-x").addEventListener("change", (event) => {
+  editPlate((plate) => {
+    plate.action.x = integerInRange(event.target.value, 0, level.width - plate.action.w);
+  }, "Plate target moved");
+});
+$("plate-y").addEventListener("change", (event) => {
+  editPlate((plate) => {
+    plate.action.y = integerInRange(event.target.value, 0, level.height - plate.action.h);
+  }, "Plate target moved");
+});
+$("plate-w").addEventListener("change", (event) => {
+  editPlate((plate) => {
+    plate.action.w = integerInRange(event.target.value, 1, level.width - plate.action.x);
+  }, "Plate target resized");
+});
+$("plate-h").addEventListener("change", (event) => {
+  editPlate((plate) => {
+    plate.action.h = integerInRange(event.target.value, 1, level.height - plate.action.y);
+  }, "Plate target resized");
+});
+$("plate-dx").addEventListener("change", (event) => {
+  editPlate((plate) => {
+    const { action } = plate;
+    action.dx = integerInRange(event.target.value, -action.x, level.width - action.x - action.w);
+  }, "Plate movement updated");
+});
+$("plate-dy").addEventListener("change", (event) => {
+  editPlate((plate) => {
+    const { action } = plate;
+    action.dy = integerInRange(event.target.value, -action.y, level.height - action.y - action.h);
+  }, "Plate movement updated");
+});
+$("plate-use-tile").addEventListener("click", () => {
+  editPlate((plate) => {
+    plate.action.type = "fill";
+    plate.action.tile = selected;
+    plate.action.rotation = selectedRotation;
+  }, "Plate fill tile set to the selected tile");
+});
+$("plate-delete").addEventListener("click", () => {
+  const plate = findSelectedPlate();
+  if (!plate) return;
+  const previous = copyLevel();
+  level.plates = level.plates.filter((entry) => entry !== plate);
+  selectedPlateId = null;
+  remember(previous);
+  syncLevel();
+  notice("Pressure plate removed");
 });
 
 map.addEventListener("pointerdown", (event) => {
@@ -841,7 +1155,7 @@ window.addEventListener("keydown", (event) => {
     if (key === "y" || event.shiftKey) travel(redoStack, undoStack, "Redone");
     else travel(undoStack, redoStack, "Undone");
   } else if (!event.ctrlKey && !event.metaKey && !event.altKey) {
-    const shortcuts = { b: "paint", e: "erase", f: "fill", i: "pick" };
+    const shortcuts = { b: "paint", e: "erase", f: "fill", i: "pick", p: "plate" };
     if (shortcuts[key]) setTool(shortcuts[key]);
     if (key === "g") toggleGrid();
     if (key === "r") rotateSelected();

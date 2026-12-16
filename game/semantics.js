@@ -16,7 +16,8 @@ const SOLID_NAME_KEYWORDS = [
 ];
 
 const HAZARD_NAME_KEYWORDS = [
-  "lava",        // Effects/Dungeon lava tiles (flag only, no damage yet)
+  "lava",        // Effects/Dungeon lava tiles
+  "spike",       // Hazards/Spikes: floor and wall-mounted spikes
 ];
 
 const SOLID_EXPLICIT = new Set([

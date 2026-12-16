@@ -20,6 +20,19 @@ const MIN_FIT_ZOOM = 0.25;  // never shrink a level below this to fit it
 const MAX_FIT_ZOOM = 8;
 const ZOOM_SMOOTH = 6;      // zoom easing (1/s)
 
+// Pressure plates: stepping on a marked cell runs its action (move, clear,
+// or fill a target rectangle on a layer). Modes: hold / toggle / once.
+const PLATE_MODES = new Set(["hold", "toggle", "once"]);
+const PLATE_ACTIONS = new Set(["move", "clear", "fill"]);
+
+// Spikes & lava hurt the player on contact. A short invulnerability window
+// and a knockback keep contact hazards from draining all health at once.
+const MAX_HEALTH = 3;
+const DAMAGE_INVULN = 1.1;   // s of invulnerability after a hit
+const DAMAGE_FLASH = 0.35;   // s screen flash after a hit
+const KNOCKBACK_DIST = 10;   // px pushed away from a hazard
+const HAZARD_MARGIN = 1;     // px contact tolerance for solid hazard tiles
+
 // Darkness & torch light (fully procedural — no asset).
 const LIGHT_REACH = 360;     // px max flood distance from the player
 const LIGHT_GROWTH = 240;    // px/s expansion while the torch is lit
@@ -56,12 +69,15 @@ const world = {
   solid: null,       // Uint8Array, 1 = blocked
   spawn: null,       // { x, y } pixels (top-left of player box)
   maps: [],          // per-manifest level rects in pixels: {x, y, w, h, title}
+  plates: [],        // pressure plates in world cell coordinates
 };
 
 const player = { x: 0, y: 0, vx: 0, vy: 0 };
+const health = { current: MAX_HEALTH, invuln: 0, flash: 0 };
 const camera = { x: 0, y: 0, zoom: DEFAULT_ZOOM, zoomTarget: DEFAULT_ZOOM };
 let activeLevel = -1;  // index into world.maps
 let recenter = false;  // true while gliding to a newly entered level
+let collisionDirty = false;
 
 // Character animation: only walk + idle are used for now.
 const anims = { walk: {}, idle: {} };
@@ -109,6 +125,49 @@ function validateLevel(level, file) {
       if (!Array.isArray(turns) || turns.length !== cells
           || turns.some((r) => !Number.isInteger(r) || r < 0 || r > 3)) {
         fail(`${file}: invalid rotations in layer "${name}".`);
+      }
+    }
+  }
+  if (level.plates !== undefined) {
+    if (!Array.isArray(level.plates)) fail(`${file}: invalid pressure plates.`);
+    const seen = new Set();
+    for (const plate of level.plates) {
+      if (!plate || typeof plate !== "object" || Array.isArray(plate)) {
+        fail(`${file}: invalid pressure plate.`);
+      }
+      const inX = (value, max) => Number.isInteger(value) && value >= 0 && value < max;
+      if (!inX(plate.x, level.width) || !inX(plate.y, level.height)
+          || !PLATE_MODES.has(plate.mode)) {
+        fail(`${file}: invalid pressure plate position or mode.`);
+      }
+      const cell = plate.y * level.width + plate.x;
+      if (seen.has(cell)) fail(`${file}: duplicate pressure plate cell.`);
+      seen.add(cell);
+      const action = plate.action;
+      if (!action || typeof action !== "object" || Array.isArray(action)
+          || !PLATE_ACTIONS.has(action.type)
+          || !level.layerOrder.includes(action.layer)) {
+        fail(`${file}: invalid pressure plate action.`);
+      }
+      if (!inX(action.x, level.width) || !inX(action.y, level.height)
+          || !Number.isInteger(action.w) || !Number.isInteger(action.h)
+          || action.w < 1 || action.h < 1
+          || action.x + action.w > level.width || action.y + action.h > level.height) {
+        fail(`${file}: invalid pressure plate target area.`);
+      }
+      if (action.type === "move") {
+        if (!Number.isInteger(action.dx) || !Number.isInteger(action.dy)
+            || action.x + action.dx < 0 || action.y + action.dy < 0
+            || action.x + action.dx + action.w > level.width
+            || action.y + action.dy + action.h > level.height) {
+          fail(`${file}: invalid pressure plate movement.`);
+        }
+      }
+      if (action.type === "fill") {
+        if (!Number.isInteger(action.tile) || !tiles.has(action.tile)
+            || !Number.isInteger(action.rotation) || action.rotation < 0 || action.rotation > 3) {
+          fail(`${file}: invalid pressure plate fill tile.`);
+        }
       }
     }
   }
@@ -183,26 +242,74 @@ async function loadWorld() {
     }
   }
 
+  loadPlates(entries);
   buildCollision(entries);
 }
 
-function buildCollision(entries) {
-  // A cell is walkable when some layer holds a non-zero, non-solid tile there.
-  // Empty cells (void between maps) and out-of-world cells are blocked.
+function loadPlates(entries) {
+  world.plates = [];
+  entries.forEach(({ offsetX, offsetY, level }, levelIndex) => {
+    for (const plate of level.plates ?? []) {
+      const action = plate.action;
+      const entry = {
+        key: levelIndex + ":" + (plate.id ?? plate.x + "," + plate.y),
+        level: levelIndex,
+        x: offsetX + plate.x,
+        y: offsetY + plate.y,
+        mode: plate.mode,
+        active: false,
+        pressed: false,
+        used: false,
+        action: {
+          type: action.type,
+          layer: action.layer,
+          x: offsetX + action.x,
+          y: offsetY + action.y,
+          w: action.w,
+          h: action.h,
+          dx: action.type === "move" ? action.dx : 0,
+          dy: action.type === "move" ? action.dy : 0,
+          tile: action.type === "fill" ? action.tile : 0,
+          rotation: action.type === "fill" ? action.rotation : 0,
+        },
+        snapshots: [],
+      };
+      const layer = world.layers.get(action.layer);
+      if (!layer) continue;
+      const { x, y, w, h } = entry.action;
+      entry.snapshots.push(captureRect(layer, x, y, w, h));
+      if (entry.action.type === "move") {
+        entry.snapshots.push(captureRect(layer, x + entry.action.dx, y + entry.action.dy, w, h));
+      }
+      world.plates.push(entry);
+    }
+  });
+}
+
+function rebuildSolid() {
+  // A cell is walkable when it holds at least one tile and none of its tiles
+  // are solid. Empty cells (void between maps) and out-of-world cells block.
   const { width, height } = world;
-  const solid = new Uint8Array(width * height);
+  const solid = world.solid || new Uint8Array(width * height);
   for (let i = 0; i < solid.length; i++) {
-    let walkable = false;
+    let hasTile = false;
+    let blocked = false;
     for (const name of world.layerOrder) {
       const id = world.layers.get(name).data[i];
-      if (id !== 0 && !isSolid(id)) {
-        walkable = true;
+      if (id === 0) continue;
+      hasTile = true;
+      if (isSolid(id)) {
+        blocked = true;
         break;
       }
     }
-    solid[i] = walkable ? 0 : 1;
+    solid[i] = hasTile && !blocked ? 0 : 1;
   }
   world.solid = solid;
+}
+
+function buildCollision(entries) {
+  rebuildSolid();
 
   // Spawn: explicit manifest pixel coords (player top-left) > first walkable
   // cell with painted ground > any walkable cell > world center.
@@ -256,6 +363,206 @@ function movePlayer(dx, dy) {
     const next = player.y + dy;
     if (!boxBlocked(player.x, next)) player.y = next;
   }
+}
+
+// ------------------------------------------------------------ pressure plates
+
+function captureRect(layer, x, y, w, h) {
+  const data = new Int32Array(w * h);
+  const rot = new Uint8Array(w * h);
+  for (let row = 0; row < h; row++) {
+    const from = (y + row) * world.width + x;
+    data.set(layer.data.subarray(from, from + w), row * w);
+    rot.set(layer.rot.subarray(from, from + w), row * w);
+  }
+  return { x, y, w, h, data, rot };
+}
+
+function restoreRect(layer, snapshot) {
+  for (let row = 0; row < snapshot.h; row++) {
+    const to = (snapshot.y + row) * world.width + snapshot.x;
+    const from = row * snapshot.w;
+    layer.data.set(snapshot.data.subarray(from, from + snapshot.w), to);
+    layer.rot.set(snapshot.rot.subarray(from, from + snapshot.w), to);
+  }
+}
+
+function writeRect(layer, x, y, w, h, data, rot) {
+  for (let row = 0; row < h; row++) {
+    const to = (y + row) * world.width + x;
+    const from = row * w;
+    layer.data.set(data.subarray(from, from + w), to);
+    layer.rot.set(rot.subarray(from, from + w), to);
+  }
+}
+
+function fillLayerRect(layer, x, y, w, h, tile, rotation) {
+  for (let row = 0; row < h; row++) {
+    const to = (y + row) * world.width + x;
+    layer.data.fill(tile, to, to + w);
+    layer.rot.fill(rotation, to, to + w);
+  }
+}
+
+// Return the layer to its saved state, then apply the action if active.
+// Every activation starts from the baseline, so toggle/hold can be reversed
+// without accumulating edits.
+function applyPlateState(plate, active) {
+  if (plate.active === active) return false;
+  plate.active = active;
+  const layer = world.layers.get(plate.action.layer);
+  if (!layer) return false;
+  for (const snapshot of plate.snapshots) restoreRect(layer, snapshot);
+  if (active) {
+    const { type, x, y, w, h, dx, dy, tile, rotation } = plate.action;
+    if (type === "move") {
+      const source = captureRect(layer, x, y, w, h);
+      fillLayerRect(layer, x, y, w, h, 0, 0);
+      writeRect(layer, x + dx, y + dy, w, h, source.data, source.rot);
+    } else if (type === "clear") {
+      fillLayerRect(layer, x, y, w, h, 0, 0);
+    } else if (type === "fill") {
+      fillLayerRect(layer, x, y, w, h, tile, rotation);
+    }
+  }
+  return true;
+}
+
+function plateTouchesPlayer(plate) {
+  const left = plate.x * CELL;
+  const top = plate.y * CELL;
+  return player.x < left + CELL && player.x + PLAYER_W > left
+      && player.y < top + CELL && player.y + PLAYER_H > top;
+}
+
+function updatePlates() {
+  let changed = false;
+  for (const plate of world.plates) {
+    const pressed = plateTouchesPlayer(plate);
+    if (pressed === plate.pressed) continue;
+    plate.pressed = pressed;
+    if (pressed) {
+      if (plate.mode === "once") {
+        if (plate.used) continue;
+        plate.used = true;
+        changed = applyPlateState(plate, true) || changed;
+      } else if (plate.mode === "toggle") {
+        changed = applyPlateState(plate, !plate.active) || changed;
+      } else {
+        changed = applyPlateState(plate, true) || changed;
+      }
+    } else if (plate.mode === "hold") {
+      changed = applyPlateState(plate, false) || changed;
+    }
+  }
+  if (changed) collisionDirty = true;
+  if (collisionDirty) {
+    rebuildSolid();
+    collisionDirty = false;
+  }
+}
+
+// ------------------------------------------------------------- hazards
+
+function isHazardCell(cx, cy) {
+  if (cx < 0 || cy < 0 || cx >= world.width || cy >= world.height) return false;
+  const i = cy * world.width + cx;
+  for (const name of world.layerOrder) {
+    const id = world.layers.get(name).data[i];
+    if (id && isHazard(id)) return true;
+  }
+  return false;
+}
+
+// Returns the closest hazard cell touching the player's box (with a small
+// margin so solid, spike-covered walls also count when bumped into), or null.
+function hazardAtPlayer() {
+  const eps = 0.001;
+  const left = player.x - HAZARD_MARGIN;
+  const top = player.y - HAZARD_MARGIN;
+  const right = player.x + PLAYER_W - eps + HAZARD_MARGIN;
+  const bottom = player.y + PLAYER_H - eps + HAZARD_MARGIN;
+  const x0 = Math.floor(left / CELL);
+  const y0 = Math.floor(top / CELL);
+  const x1 = Math.floor(right / CELL);
+  const y1 = Math.floor(bottom / CELL);
+  const pcx = player.x + PLAYER_W / 2;
+  const pcy = player.y + PLAYER_H / 2;
+  let best = null;
+  let bestDist = Infinity;
+  for (let cy = y0; cy <= y1; cy++) {
+    for (let cx = x0; cx <= x1; cx++) {
+      if (!isHazardCell(cx, cy)) continue;
+      const dx = pcx - (cx * CELL + CELL / 2);
+      const dy = pcy - (cy * CELL + CELL / 2);
+      const dist = dx * dx + dy * dy;
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = { cx, cy };
+      }
+    }
+  }
+  return best;
+}
+
+function knockbackFrom(source) {
+  const pcx = player.x + PLAYER_W / 2;
+  const pcy = player.y + PLAYER_H / 2;
+  let dx = pcx - (source.cx * CELL + CELL / 2);
+  let dy = pcy - (source.cy * CELL + CELL / 2);
+  let len = Math.hypot(dx, dy);
+  if (len < 0.001) {
+    if (Math.hypot(player.vx, player.vy) > 1) {
+      dx = -player.vx;
+      dy = -player.vy;
+    } else {
+      const dirs = { left: [-1, 0], right: [1, 0], up: [0, -1], down: [0, 1] };
+      [dx, dy] = dirs[anim.facing] || [0, 1];
+    }
+    len = Math.hypot(dx, dy) || 1;
+  }
+  movePlayer((dx / len) * KNOCKBACK_DIST, (dy / len) * KNOCKBACK_DIST);
+}
+
+function updateHudHealth() {
+  const el = document.getElementById("health");
+  if (!el) return;
+  el.replaceChildren();
+  for (let i = 0; i < MAX_HEALTH; i++) {
+    const heart = document.createElement("span");
+    heart.textContent = i < health.current ? "♥" : "♡";
+    if (i >= health.current) heart.className = "lost";
+    el.append(heart);
+  }
+  el.setAttribute("aria-label", `Health: ${health.current} of ${MAX_HEALTH}`);
+  el.dataset.health = String(health.current);
+}
+
+function hurtPlayer(source) {
+  if (health.invuln > 0) return;
+  health.current = Math.max(0, health.current - 1);
+  health.invuln = DAMAGE_INVULN;
+  health.flash = DAMAGE_FLASH;
+  if (health.current <= 0) {
+    player.x = world.spawn.x;
+    player.y = world.spawn.y;
+    player.vx = 0;
+    player.vy = 0;
+    health.current = MAX_HEALTH;
+    health.invuln = 1.5;
+    anim.facing = "down";
+  } else {
+    knockbackFrom(source);
+  }
+  updateHudHealth();
+}
+
+function updateHazards(dt) {
+  if (health.invuln > 0) health.invuln = Math.max(0, health.invuln - dt);
+  if (health.flash > 0) health.flash = Math.max(0, health.flash - dt);
+  if (health.invuln > 0) return;
+  const hazard = hazardAtPlayer();
+  if (hazard) hurtPlayer(hazard);
 }
 
 // ---------------------------------------------------------------- character
@@ -314,6 +621,25 @@ function drawLayerRange(layer, x0, y0, x1, y1) {
       const tile = tiles.get(id);
       if (tile) drawTile(tile, cx * CELL, cy * CELL, layer.rot[i]);
     }
+  }
+}
+
+// Pressure plate markers sit on top of every layer (under darkness): a cool
+// outline while idle, warm fill while active.
+function drawPlates(x0, y0, x1, y1) {
+  for (const plate of world.plates) {
+    if (plate.x < x0 || plate.x > x1 || plate.y < y0 || plate.y > y1) continue;
+    const x = plate.x * CELL;
+    const y = plate.y * CELL;
+    ctx.save();
+    ctx.fillStyle = plate.active ? "rgba(255, 207, 110, 0.38)" : "rgba(127, 211, 255, 0.16)";
+    ctx.fillRect(x + 2, y + 2, CELL - 4, CELL - 4);
+    ctx.strokeStyle = plate.active ? "#ffcf6e" : "#7fd3ff";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + 1.5, y + 1.5, CELL - 3, CELL - 3);
+    ctx.fillStyle = plate.active ? "#ffcf6e" : "#7fd3ff";
+    ctx.fillRect(x + CELL / 2 - 2, y + CELL / 2 - 2, 4, 4);
+    ctx.restore();
   }
 }
 
@@ -585,6 +911,22 @@ function renderDarkness(snapX, snapY, scale) {
   }
 }
 
+function drawDamageFlash() {
+  if (health.flash <= 0) return;
+  const strength = health.flash / DAMAGE_FLASH;
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  const cx = canvas.width / 2;
+  const cy = canvas.height / 2;
+  const outer = Math.hypot(cx, cy);
+  const glow = ctx.createRadialGradient(cx, cy, outer * 0.35, cx, cy, outer);
+  glow.addColorStop(0, "rgba(230, 20, 20, 0)");
+  glow.addColorStop(1, `rgba(230, 20, 20, ${0.55 * strength})`);
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.restore();
+}
+
 function render() {
   const { w, h, dpr } = viewport;
   ctx.imageSmoothingEnabled = false;
@@ -611,9 +953,15 @@ function render() {
     drawLayerRange(world.layers.get(world.layerOrder[li]), x0, y0, x1, y1);
   }
 
+  // Pressure plate markers belong to the floor: draw them before the player
+  // so the character walks over a plate instead of being covered by it.
+  drawPlates(x0, y0, x1, y1);
+
   // …then the player (LPC sprite anchored by its shadow to the feet box)…
   const sprite = currentSprite();
-  if (sprite) {
+  const blinking = health.invuln > 0 && health.flash <= 0
+    && Math.floor(anim.time * 18) % 2 === 0;
+  if (sprite && !blinking) {
     const size = 64 * SPRITE_SCALE;
     const snap = (v) => Math.round(v * scale) / scale;
     const drawX = snap(player.x + PLAYER_W / 2 - SHADOW_X * SPRITE_SCALE);
@@ -626,8 +974,9 @@ function render() {
     drawLayerRange(world.layers.get(world.layerOrder[li]), x0, y0, x1, y1);
   }
 
-  // …then the darkness/lighting pass on top of everything.
+  // Darkness/lighting, then the red damage flash on top.
   renderDarkness(snapX, snapY, scale);
+  drawDamageFlash();
 }
 
 // Capped lead applied to the aim point in the direction of travel.
@@ -770,6 +1119,8 @@ function frame(time) {
   const oldX = player.x;
   const oldY = player.y;
   movePlayer(dx * PLAYER_SPEED * dt, dy * PLAYER_SPEED * dt);
+  updatePlates();
+  updateHazards(dt);
   if (dt > 0) {
     player.vx = (player.x - oldX) / dt;
     player.vy = (player.y - oldY) / dt;
@@ -850,6 +1201,7 @@ async function start() {
   camera.y = startMap.y + startMap.h / 2 - viewport.h / camera.zoom / 2;
   recenter = false;
   updateHudLevel();
+  updateHudHealth();
 
   requestAnimationFrame((time) => {
     lastTime = time;
