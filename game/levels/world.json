@@ -1,0 +1,55 @@
+[
+  {
+    "file": "room-entry.json",
+    "x": 0,
+    "y": 0,
+    "spawn": [
+      32,
+      48
+    ]
+  },
+  {
+    "file": "room-grand.json",
+    "x": 256,
+    "y": 0
+  },
+  {
+    "file": "room-east.json",
+    "x": 896,
+    "y": 0
+  },
+  {
+    "file": "room-west.json",
+    "x": 0,
+    "y": 192
+  },
+  {
+    "file": "room-treasury.json",
+    "x": 256,
+    "y": 448,
+    "dark": true
+  },
+  {
+    "file": "room-nook.json",
+    "x": 1152,
+    "y": 0
+  },
+  {
+    "file": "room-reliquary.json",
+    "x": 896,
+    "y": 192,
+    "dark": true
+  },
+  {
+    "file": "room-store.json",
+    "x": 1152,
+    "y": 192,
+    "dark": true
+  },
+  {
+    "file": "room-maze.json",
+    "x": 256,
+    "y": 1088,
+    "dark": true
+  }
+]

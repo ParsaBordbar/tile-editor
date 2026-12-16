@@ -1,0 +1,45 @@
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #0b0d12;
+}
+
+#game {
+  display: block;
+  width: 100vw;
+  height: 100vh;
+  image-rendering: pixelated;
+}
+
+#hud {
+  position: fixed;
+  left: 10px;
+  bottom: 10px;
+  color: #cfd6e4;
+  font: 12px/1.5 ui-monospace, monospace;
+  text-shadow: 0 1px 2px #000;
+  pointer-events: none;
+  user-select: none;
+}
+
+#world-title { color: #fff; font-size: 14px; margin-bottom: 2px; }
+#hud .hint { opacity: 0.65; }
+#hud code { color: #9ecbff; }
+
+#error {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: #0b0d12;
+  color: #ff8f8f;
+  font: 14px/1.6 ui-monospace, monospace;
+  white-space: pre-wrap;
+  text-align: center;
+}
+#error[hidden] { display: none; }
