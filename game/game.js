@@ -151,6 +151,15 @@ const REVEAL_TIME = 1.2;     // s — claim bloom duration
 let revealT = -1;            // seconds into the bloom; -1 = idle
 let ghostRect = null;        // claimed level's cell rect {x0,y0,x1,y1} (x1/y1 exclusive)
 
+// Chessboard level (armed by the turquoise-glow passive): walk freely, press
+// E on a square to append it to the glowing path — legal only when it is a
+// knight's move (2x1 squares) from the path's end. A wrong press resets the
+// path to the entry square. Reaching the destination opens the right door.
+const CHESS_DEST = { x: 7, y: 3 };   // destination square in board coords
+let chessMode = "off";               // "off" | "active" | "done"
+let chessTrail = [];                 // ordered glowing squares; [0] = entry
+let chessCells = null;               // interior bounds {x0,y0,x1,y1} (x1/y1 exclusive)
+
 function fail(message) {
   const el = document.getElementById("error");
   el.textContent = message;
@@ -337,6 +346,15 @@ async function loadWorld() {
   loadPlates(entries);
   buildCollision(entries);
   world.chessboards = detectChessboards();
+
+  // Chessboard mechanics are bound to the level titled "Chessboard": interior
+  // cells are the map rect minus its 1-cell wall ring.
+  const chessMap = world.maps.find((map) => map.title === "Chessboard");
+  chessCells = chessMap
+    ? { x0: chessMap.x / CELL + 1, y0: chessMap.y / CELL + 1,
+        x1: (chessMap.x + chessMap.w) / CELL - 1,
+        y1: (chessMap.y + chessMap.h) / CELL - 1 }
+    : null;
 }
 
 function loadItems(entries) {
@@ -625,6 +643,76 @@ function updatePassivePickup() {
       return;
     }
   }
+}
+
+// ------------------------------------------------------ chessboard puzzle
+
+function cellInsideChessBoard(cx, cy) {
+  return chessCells !== null
+    && cx >= chessCells.x0 && cx < chessCells.x1
+    && cy >= chessCells.y0 && cy < chessCells.y1;
+}
+
+// Square (0..7, 0..7) containing a board cell, and its center cell.
+function chessSquareOf(cx, cy) {
+  return { x: Math.floor((cx - chessCells.x0) / 3), y: Math.floor((cy - chessCells.y0) / 3) };
+}
+
+function chessSquareCenter(square) {
+  return { x: chessCells.x0 + square.x * 3 + 1, y: chessCells.y0 + square.y * 3 + 1 };
+}
+
+// Arm the puzzle on the first step onto the board (passive required).
+function updateChess() {
+  if (chessMode === "done" || !chessCells) return;
+  if (!playerPassives.has("turquoise-glow")) {
+    chessMode = "off";
+    chessTrail = [];
+    return;
+  }
+  if (chessMode !== "active") {
+    const cell = playerCell();
+    if (cellInsideChessBoard(cell.x, cell.y)) {
+      chessMode = "active";
+      chessTrail = [chessSquareOf(cell.x, cell.y)];
+    }
+  }
+}
+
+// E on the board: append the square under the player when it is a knight's
+// move (2x1 squares) from the path's end; any other press resets the path to
+// the entry square. Reaching the destination opens the right-hand door.
+// Returns true when the press was consumed by the chessboard.
+function tryActivateChessSquare() {
+  if (chessMode !== "active" || !chessCells) return false;
+  const cell = playerCell();
+  if (!cellInsideChessBoard(cell.x, cell.y)) return false;
+  const square = chessSquareOf(cell.x, cell.y);
+  const end = chessTrail[chessTrail.length - 1];
+  if (square.x === end.x && square.y === end.y) return true;
+  const dx = Math.abs(square.x - end.x);
+  const dy = Math.abs(square.y - end.y);
+  if ((dx === 2 && dy === 1) || (dx === 1 && dy === 2)) {
+    chessTrail.push(square);
+    if (square.x === CHESS_DEST.x && square.y === CHESS_DEST.y) openChessDoor();
+  } else {
+    chessTrail = [chessTrail[0]];
+  }
+  return true;
+}
+
+// The destination square is reached: knock out the right wall (two cells
+// beside the destination) so the next level can connect later.
+function openChessDoor() {
+  if (!chessCells) return;
+  const ground = world.layers.get("Ground");
+  if (!ground) return;
+  const wallX = chessCells.x0 + CHESS_DEST.x * 3 + 3;
+  const doorY = chessCells.y0 + CHESS_DEST.y * 3 + 1;
+  fillLayerRect(ground, wallX, doorY, 1, 2, 2, 0);
+  rebuildSolid();
+  rayCache = null; // walls changed — recast any torch rays
+  chessMode = "done";
 }
 
 // ------------------------------------------------------------- chessboards
@@ -938,6 +1026,11 @@ function hurtPlayer(source) {
     health.current = MAX_HEALTH;
     health.invuln = 1.5;
     anim.facing = "down";
+    // An unfinished puzzle restarts on re-entry; a solved one stays solved.
+    if (chessMode === "active") {
+      chessMode = "off";
+      chessTrail = [];
+    }
   } else {
     knockbackFrom(source);
   }
@@ -1044,6 +1137,166 @@ function drawKnightMoves(x0, y0, x1, y1) {
     ctx.arc(px + CELL / 2, py + CELL / 2, 2.2, 0, Math.PI * 2);
     ctx.fill();
   }
+  ctx.restore();
+}
+
+// Ancient glowing path over the board (under the player): breathing halos,
+// etched double borders, and a pulsing destination seal with corner ticks.
+function drawChessTrail(x0, y0, x1, y1) {
+  if (!chessCells || !chessTrail.length) return;
+  const inView = (cx, cy) => cx + 2 >= x0 && cx <= x1 && cy + 2 >= y0 && cy <= y1;
+  const breathe = 0.7 + 0.3 * Math.sin(anim.time * 1.6);
+  ctx.save();
+
+  // Soft bloom halos under every glowing square.
+  ctx.globalCompositeOperation = "lighter";
+  for (const square of chessTrail) {
+    const cx = chessCells.x0 + square.x * 3;
+    const cy = chessCells.y0 + square.y * 3;
+    if (!inView(cx, cy)) continue;
+    const mx = (cx + 1) * CELL, my = (cy + 1) * CELL;
+    const halo = ctx.createRadialGradient(mx, my, 6, mx, my, 44);
+    halo.addColorStop(0, `rgba(64,224,208,${(0.34 * breathe).toFixed(3)})`);
+    halo.addColorStop(0.55, `rgba(64,224,208,${(0.12 * breathe).toFixed(3)})`);
+    halo.addColorStop(1, "rgba(64,224,208,0)");
+    ctx.fillStyle = halo;
+    ctx.fillRect(mx - 46, my - 46, 92, 92);
+  }
+  if (chessMode === "active") {
+    const cx = chessCells.x0 + CHESS_DEST.x * 3;
+    const cy = chessCells.y0 + CHESS_DEST.y * 3;
+    if (inView(cx, cy)) {
+      const mx = (cx + 1) * CELL, my = (cy + 1) * CELL;
+      const pulse = 0.55 + 0.45 * Math.sin(anim.time * 3);
+      const halo = ctx.createRadialGradient(mx, my, 6, mx, my, 52);
+      halo.addColorStop(0, `rgba(64,224,208,${(0.4 * pulse).toFixed(3)})`);
+      halo.addColorStop(1, "rgba(64,224,208,0)");
+      ctx.fillStyle = halo;
+      ctx.fillRect(mx - 54, my - 54, 108, 108);
+    }
+  }
+  ctx.globalCompositeOperation = "source-over";
+
+  // Etched fill + double border on each path square.
+  for (const square of chessTrail) {
+    const cx = chessCells.x0 + square.x * 3;
+    const cy = chessCells.y0 + square.y * 3;
+    if (!inView(cx, cy)) continue;
+    const px = cx * CELL, py = cy * CELL;
+    ctx.fillStyle = `rgba(64,224,208,${(0.13 + 0.07 * breathe).toFixed(3)})`;
+    ctx.fillRect(px, py, CELL * 3, CELL * 3);
+    ctx.strokeStyle = `rgba(64,224,208,${(0.55 + 0.3 * breathe).toFixed(3)})`;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(px + 1, py + 1, CELL * 3 - 2, CELL * 3 - 2);
+    ctx.strokeStyle = "rgba(180,255,240,0.28)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(px + 3.5, py + 3.5, CELL * 3 - 7, CELL * 3 - 7);
+  }
+
+  // Destination seal: dashed ring + corner ticks, pulsing while active.
+  if (chessMode === "active") {
+    const cx = chessCells.x0 + CHESS_DEST.x * 3;
+    const cy = chessCells.y0 + CHESS_DEST.y * 3;
+    if (inView(cx, cy)) {
+      const px = cx * CELL, py = cy * CELL;
+      const alpha = (0.6 + 0.35 * Math.sin(anim.time * 3)).toFixed(3);
+      ctx.strokeStyle = `rgba(64,224,208,${alpha})`;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 3]);
+      ctx.strokeRect(px + 2, py + 2, CELL * 3 - 4, CELL * 3 - 4);
+      ctx.setLineDash([]);
+      const tick = 7;
+      const rx = px + CELL * 3 - 5;
+      const by = py + CELL * 3 - 5;
+      ctx.strokeStyle = `rgba(180,255,240,${alpha})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(px + 5, py + 5 + tick); ctx.lineTo(px + 5, py + 5); ctx.lineTo(px + 5 + tick, py + 5);
+      ctx.moveTo(rx - tick, py + 5); ctx.lineTo(rx, py + 5); ctx.lineTo(rx, py + 5 + tick);
+      ctx.moveTo(px + 5, by - tick); ctx.lineTo(px + 5, by); ctx.lineTo(px + 5 + tick, by);
+      ctx.moveTo(rx - tick, by); ctx.lineTo(rx, by); ctx.lineTo(rx, by - tick);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+// Sealed stone door on the right wall — visible (with the passive) long before
+// the puzzle opens it; the seam brightens as the path grows.
+function drawChessDoor(x0, y0, x1, y1) {
+  if (!chessCells || chessMode === "done") return;
+  if (!playerPassives.has("turquoise-glow")) return;
+  const wallX = chessCells.x0 + CHESS_DEST.x * 3 + 3;
+  const doorY = chessCells.y0 + CHESS_DEST.y * 3 + 1;
+  if (wallX < x0 || wallX > x1 || doorY < y0 || doorY + 1 > y1) return;
+  const px = wallX * CELL, py = doorY * CELL;
+  const w = CELL, h = CELL * 2;
+  const progress = Math.min(1, Math.max(0, (chessTrail.length - 1) / 5));
+  const breathe = 0.65 + 0.35 * Math.sin(anim.time * 2);
+  const glow = chessMode === "active"
+    ? (0.4 + 0.5 * progress) * breathe
+    : 0.3 + 0.25 * progress;
+  ctx.save();
+
+  // Stone slab, darker than the wall it covers.
+  ctx.fillStyle = "rgba(10,18,20,0.78)";
+  ctx.fillRect(px, py, w, h);
+  // Frame + two ancient bands.
+  ctx.strokeStyle = "rgba(140,170,170,0.4)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(px + 0.5, py + 0.5, w - 1, h - 1);
+  ctx.strokeStyle = "rgba(140,170,170,0.3)";
+  ctx.beginPath();
+  ctx.moveTo(px + 3, py + h / 3); ctx.lineTo(px + w - 3, py + h / 3);
+  ctx.moveTo(px + 3, py + (2 * h) / 3); ctx.lineTo(px + w - 3, py + (2 * h) / 3);
+  ctx.stroke();
+
+  // Glowing seam down the middle + halo (bloom pass).
+  ctx.globalCompositeOperation = "lighter";
+  const seam = ctx.createLinearGradient(px + w / 2, py, px + w / 2, py + h);
+  seam.addColorStop(0, "rgba(64,224,208,0)");
+  seam.addColorStop(0.5, `rgba(64,224,208,${glow.toFixed(3)})`);
+  seam.addColorStop(1, "rgba(64,224,208,0)");
+  ctx.strokeStyle = seam;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(px + w / 2, py + 2);
+  ctx.lineTo(px + w / 2, py + h - 2);
+  ctx.stroke();
+  const halo = ctx.createRadialGradient(px + w / 2, py + h / 2, 4, px + w / 2, py + h / 2, h);
+  halo.addColorStop(0, `rgba(64,224,208,${(glow * 0.45).toFixed(3)})`);
+  halo.addColorStop(1, "rgba(64,224,208,0)");
+  ctx.fillStyle = halo;
+  ctx.fillRect(px - w / 2, py - h / 2, w * 2, h * 2);
+  ctx.restore();
+}
+
+// Knight piece sign on the wall beside the entrance — shown once the player
+// holds the turquoise-glow passive, hinting at how the board must be crossed.
+function drawChessSign(x0, y0, x1, y1) {
+  if (!chessCells || !playerPassives.has("turquoise-glow")) return;
+  const tile = tiles.get(279); // Chess / White Knight
+  if (!tile) return;
+  const cx = chessCells.x0 - 1;  // wall column beside the doorway
+  const cy = chessCells.y0 + 10; // wall cell above the doorway
+  if (cx < x0 || cx > x1 || cy < y0 || cy > y1) return;
+  const px = cx * CELL, py = cy * CELL;
+  const breathe = 0.7 + 0.3 * Math.sin(anim.time * 2.5);
+  ctx.save();
+  // Soft bloom halo behind the plate.
+  ctx.globalCompositeOperation = "lighter";
+  const halo = ctx.createRadialGradient(px + CELL / 2, py + CELL / 2, 3, px + CELL / 2, py + CELL / 2, 30);
+  halo.addColorStop(0, `rgba(64,224,208,${(0.3 * breathe).toFixed(3)})`);
+  halo.addColorStop(1, "rgba(64,224,208,0)");
+  ctx.fillStyle = halo;
+  ctx.fillRect(px - 16, py - 16, CELL + 32, CELL + 32);
+  ctx.globalCompositeOperation = "source-over";
+  ctx.fillStyle = `rgba(64,224,208,${(0.13 + 0.07 * breathe).toFixed(3)})`;
+  ctx.fillRect(px + 1, py + 1, CELL - 2, CELL - 2);
+  ctx.strokeStyle = `rgba(64,224,208,${(0.5 + 0.3 * breathe).toFixed(3)})`;
+  ctx.lineWidth = 1;
+  ctx.strokeRect(px + 1.5, py + 1.5, CELL - 3, CELL - 3);
+  drawTile(tile, px, py, 0);
   ctx.restore();
 }
 
@@ -1786,6 +2039,9 @@ function render() {
   drawPlates(x0, y0, x1, y1);
   drawItems(x0, y0, x1, y1);
   drawKnightMoves(x0, y0, x1, y1);
+  drawChessTrail(x0, y0, x1, y1);
+  drawChessSign(x0, y0, x1, y1);
+  drawChessDoor(x0, y0, x1, y1);
 
   // …then the player (LPC sprite anchored by its shadow to the feet box)…
   const sprite = currentSprite();
@@ -1981,6 +2237,7 @@ function frame(time) {
   updatePlates();
   updateHazards(dt);
   updatePassivePickup();
+  updateChess();
   if (dt > 0) {
     player.vx = (player.x - oldX) / dt;
     player.vy = (player.y - oldY) / dt;
@@ -2044,7 +2301,9 @@ window.addEventListener("keydown", (event) => {
   if ((event.code === "Digit1" || event.code === "Numpad1" || key === "1") && !event.repeat) toggleTorch();
   if ((key === "e" || key === " " || event.code === "Space") && !event.repeat) {
     event.preventDefault();
-    interactItem();
+    // On the chessboard E extends/resets the glowing path instead of using
+    // items (the board holds none).
+    if (!(key === "e" && tryActivateChessSquare())) interactItem();
   }
   if (KNIGHT_MOVES[key] && playerChessboard()) {
     event.preventDefault();
