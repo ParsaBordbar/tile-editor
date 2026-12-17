@@ -938,45 +938,57 @@ function updatePlates() {
 
 // ------------------------------------------------------------- hazards
 
-function isHazardCell(cx, cy) {
-  if (cx < 0 || cy < 0 || cx >= world.width || cy >= world.height) return false;
+// First hazard tile id in a cell (any layer), or 0.
+function hazardTileAt(cx, cy) {
+  if (cx < 0 || cy < 0 || cx >= world.width || cy >= world.height) return 0;
   const i = cy * world.width + cx;
   for (const name of world.layerOrder) {
     const id = world.layers.get(name).data[i];
-    if (id && isHazard(id)) return true;
+    if (id && isHazard(id)) return id;
   }
-  return false;
+  return 0;
 }
 
-// Returns the closest hazard cell touching the player's box (with a small
-// margin so solid, spike-covered walls also count when bumped into), or null.
+function isHazardCell(cx, cy) {
+  return hazardTileAt(cx, cy) !== 0;
+}
+
+// Returns the closest hazard cell touching the player's box, or null.
+// Floor spikes (non-solid) trigger only when the box actually enters their
+// cell, so walking past in the next cell is always safe. Solid hazard tiles
+// (wall-mounted spikes) keep a small margin so bumping into them counts.
 function hazardAtPlayer() {
   const eps = 0.001;
-  const left = player.x - HAZARD_MARGIN;
-  const top = player.y - HAZARD_MARGIN;
-  const right = player.x + PLAYER_W - eps + HAZARD_MARGIN;
-  const bottom = player.y + PLAYER_H - eps + HAZARD_MARGIN;
-  const x0 = Math.floor(left / CELL);
-  const y0 = Math.floor(top / CELL);
-  const x1 = Math.floor(right / CELL);
-  const y1 = Math.floor(bottom / CELL);
   const pcx = player.x + PLAYER_W / 2;
   const pcy = player.y + PLAYER_H / 2;
-  let best = null;
-  let bestDist = Infinity;
-  for (let cy = y0; cy <= y1; cy++) {
-    for (let cx = x0; cx <= x1; cx++) {
-      if (!isHazardCell(cx, cy)) continue;
-      const dx = pcx - (cx * CELL + CELL / 2);
-      const dy = pcy - (cy * CELL + CELL / 2);
-      const dist = dx * dx + dy * dy;
-      if (dist < bestDist) {
-        bestDist = dist;
-        best = { cx, cy };
+  const nearest = (l, t, r, b, solidOnly) => {
+    const x0 = Math.floor(l / CELL), y0 = Math.floor(t / CELL);
+    const x1 = Math.floor(r / CELL), y1 = Math.floor(b / CELL);
+    let best = null, bestDist = Infinity;
+    for (let cy = y0; cy <= y1; cy++) {
+      for (let cx = x0; cx <= x1; cx++) {
+        const id = hazardTileAt(cx, cy);
+        if (!id) continue;
+        if (solidOnly && !isSolid(id)) continue;
+        const dx = pcx - (cx * CELL + CELL / 2);
+        const dy = pcy - (cy * CELL + CELL / 2);
+        const dist = dx * dx + dy * dy;
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = { cx, cy };
+        }
       }
     }
-  }
-  return best;
+    return best;
+  };
+  // Exact box first: non-solid floor spikes must be stepped into.
+  const hit = nearest(player.x, player.y,
+    player.x + PLAYER_W - eps, player.y + PLAYER_H - eps, false);
+  if (hit) return hit;
+  // Then the margin box, solid hazard tiles only (wall spikes on bump).
+  return nearest(player.x - HAZARD_MARGIN, player.y - HAZARD_MARGIN,
+    player.x + PLAYER_W - eps + HAZARD_MARGIN,
+    player.y + PLAYER_H - eps + HAZARD_MARGIN, true);
 }
 
 function knockbackFrom(source) {
