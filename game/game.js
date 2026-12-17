@@ -39,6 +39,11 @@ const HAZARD_MARGIN = 1;     // px contact tolerance for solid hazard tiles
 const PLAYER_WEIGHT = 1;
 const CARRY_SPEED_PENALTY = 0.22; // speed divisor per weight unit
 const ITEM_WEIGHT_MAX = 99;
+// Passive effects: granted by items marked with `passive` in the level JSON,
+// never held, and kept for the rest of the run (they survive death/respawn).
+const PASSIVE_EFFECTS = new Set(["turquoise-glow"]);
+const PASSIVE_LABELS = { "turquoise-glow": "turquoise glow" };
+const ORB_ANIM_FRAMES = [239, 240, 241, 242]; // Orb appearance frames
 
 // Darkness & torch light (fully procedural — no asset).
 const LIGHT_REACH = 360;     // px max flood distance from the player
@@ -86,6 +91,7 @@ const world = {
 const player = { x: 0, y: 0, vx: 0, vy: 0 };
 const health = { current: MAX_HEALTH, invuln: 0, flash: 0 };
 let heldItem = null;
+const playerPassives = new Set();
 const camera = { x: 0, y: 0, zoom: DEFAULT_ZOOM, zoomTarget: DEFAULT_ZOOM };
 let activeLevel = -1;  // index into world.maps
 let recenter = false;  // true while gliding to a newly entered level
@@ -123,6 +129,7 @@ const HUD_KNIGHT_HINTS = [
 ];
 let hudScale = 1;
 let hudViewW = 0;
+let hudCssH = 0; // CSS px reserved at the top of the window for the HUD strip
 let hudTitle = "loading…";
 let hudItemFlash = 0;
 
@@ -136,6 +143,13 @@ const lightCtx = lightCanvas.getContext("2d");
 let rayCache = null;         // memo for castLightRays
 const embers = [];
 let emberAcc = 0;            // fractional spawn accumulator
+
+// Objective claim: the level's darkness lifts at once, a turquoise bloom
+// expands from the player, and the level's interior walls turn ghost — you
+// walk through them, but the border ring (and every other level) stays solid.
+const REVEAL_TIME = 1.2;     // s — claim bloom duration
+let revealT = -1;            // seconds into the bloom; -1 = idle
+let ghostRect = null;        // claimed level's cell rect {x0,y0,x1,y1} (x1/y1 exclusive)
 
 function fail(message) {
   const el = document.getElementById("error");
@@ -193,6 +207,10 @@ function validateLevel(level, file) {
       const weight = item.weight === undefined ? 1 : item.weight;
       if (!Number.isInteger(weight) || weight < 1 || weight > ITEM_WEIGHT_MAX) {
         fail(`${file}: invalid item weight.`);
+      }
+      if (item.passive !== undefined
+          && (typeof item.passive !== "string" || !PASSIVE_EFFECTS.has(item.passive))) {
+        fail(`${file}: unknown passive effect "${item.passive}".`);
       }
     }
   }
@@ -332,6 +350,7 @@ function loadItems(entries) {
         y: offsetY + item.y,
         tile: item.tile,
         weight: item.weight ?? 1,
+        passive: item.passive,
       });
     }
   });
@@ -436,7 +455,14 @@ function isSolidAt(px, py) {
   const cx = Math.floor(px / CELL);
   const cy = Math.floor(py / CELL);
   if (cx < 0 || cy < 0 || cx >= world.width || cy >= world.height) return true;
-  return world.solid[cy * world.width + cx] === 1;
+  if (world.solid[cy * world.width + cx] === 0) return false;
+  // Claimed level: interior walls no longer block — but only inside that
+  // level's rect, minus its border ring, so other levels are untouched and
+  // the player can never leave through the outer walls.
+  if (ghostRect
+      && cx > ghostRect.x0 && cx < ghostRect.x1 - 1
+      && cy > ghostRect.y0 && cy < ghostRect.y1 - 1) return false;
+  return true;
 }
 
 function boxBlocked(x, y) {
@@ -468,7 +494,9 @@ function itemAtCell(cx, cy) {
 function itemBlocksAt(px, py) {
   const cx = Math.floor(px / CELL);
   const cy = Math.floor(py / CELL);
-  return itemAtCell(cx, cy) !== null;
+  const item = itemAtCell(cx, cy);
+  // Passive prizes don't block: you walk into them and they're absorbed.
+  return item !== null && !item.passive;
 }
 
 function playerCell() {
@@ -497,8 +525,9 @@ function canPlaceItemAt(cx, cy) {
 function updateHudCarry() {
   const el = document.getElementById("carry");
   if (!el) return;
+  const passives = [...playerPassives].map((key) => PASSIVE_LABELS[key] ?? key).join(", ");
   if (!heldItem) {
-    el.textContent = "Hands empty";
+    el.textContent = passives ? `Hands empty · Passive: ${passives}` : "Hands empty";
     delete el.dataset.item;
     return;
   }
@@ -546,7 +575,56 @@ function interactItem() {
   }
   const cell = facingCell();
   const item = itemAtCell(cell.x, cell.y) || itemAtCell(playerCell().x, playerCell().y);
-  if (item) pickUpItem(item);
+  if (!item) return;
+  if (item.passive) {
+    grantPassive(item);
+    return;
+  }
+  pickUpItem(item);
+}
+
+// Shared by the E-use and the touch pickup of passive items: absorb the
+// prize, grant its effect, then claim the level it sits in.
+function grantPassive(item) {
+  world.items = world.items.filter((entry) => entry !== item);
+  playerPassives.add(item.passive);
+  hudItemFlash = 1;
+  updateHudCarry();
+  claimLevel();
+}
+
+// Claim the level the player is standing in: darkness lifts immediately, the
+// bloom animation starts, and this level's interior walls become passable.
+// Scoped to the level's own rect — other levels' collision is never touched,
+// and the border ring keeps the player inside.
+function claimLevel() {
+  const index = levelIndexAt(player.x + PLAYER_W / 2, player.y + PLAYER_H / 2);
+  if (index === -1) return;
+  const map = world.maps[index];
+  map.dark = false;
+  ghostRect = {
+    x0: Math.round(map.x / CELL),
+    y0: Math.round(map.y / CELL),
+    x1: Math.round((map.x + map.w) / CELL),
+    y1: Math.round((map.y + map.h) / CELL),
+  };
+  rayCache = null; // walls changed — recast any torch rays
+  if (revealT < 0) revealT = 0;
+}
+
+// Passive prizes are collected by walking into them.
+function updatePassivePickup() {
+  if (!world.items.some((item) => item.passive)) return;
+  const x0 = player.x, y0 = player.y;
+  const x1 = player.x + PLAYER_W, y1 = player.y + PLAYER_H;
+  for (const item of world.items) {
+    if (!item.passive) continue;
+    const ix = item.x * CELL, iy = item.y * CELL;
+    if (x1 > ix && x0 < ix + CELL && y1 > iy && y0 < iy + CELL) {
+      grantPassive(item);
+      return;
+    }
+  }
 }
 
 // ------------------------------------------------------------- chessboards
@@ -936,7 +1014,11 @@ function drawLayerRange(layer, x0, y0, x1, y1) {
 function drawItems(x0, y0, x1, y1) {
   for (const item of world.items) {
     if (item.x < x0 || item.x > x1 || item.y < y0 || item.y > y1) continue;
-    const tile = tiles.get(item.tile);
+    let id = item.tile;
+    if (ORB_ANIM_FRAMES.includes(id)) {
+      id = ORB_ANIM_FRAMES[Math.floor(anim.time * 6) % ORB_ANIM_FRAMES.length];
+    }
+    const tile = tiles.get(id);
     if (tile) drawTile(tile, item.x * CELL, item.y * CELL, 0);
   }
 }
@@ -1184,6 +1266,23 @@ function renderDarkness(snapX, snapY, scale) {
       }
     }
 
+    // Prize shimmer: passive items pulse a soft light hole through the dark
+    // so the goal glimmers before you reach it.
+    for (const item of world.items) {
+      if (!item.passive) continue;
+      const ix = (item.x * CELL + CELL / 2 - snapX) * scale;
+      const iy = (item.y * CELL + CELL / 2 - snapY) * scale;
+      const r = (24 + 4 * Math.sin(anim.time * 3 + item.x)) * scale;
+      const shimmer = lightCtx.createRadialGradient(ix, iy, 0, ix, iy, r);
+      shimmer.addColorStop(0, "rgba(255,255,255,0.95)");
+      shimmer.addColorStop(0.5, "rgba(255,255,255,0.35)");
+      shimmer.addColorStop(1, "rgba(255,255,255,0)");
+      lightCtx.fillStyle = shimmer;
+      lightCtx.beginPath();
+      lightCtx.arc(ix, iy, r, 0, Math.PI * 2);
+      lightCtx.fill();
+    }
+
     lightCtx.globalCompositeOperation = "source-over";
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.drawImage(lightCanvas, 0, 0);
@@ -1276,6 +1375,60 @@ function drawDamageFlash() {
   ctx.restore();
 }
 
+// Passive turquoise aura: an additive halo drawn above the darkness (screen
+// space) so it stays visible anywhere, pulsing gently with time.
+function drawPassiveGlow(snapX, snapY, scale) {
+  if (!playerPassives.has("turquoise-glow")) return;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = "lighter";
+  const px = (player.x + PLAYER_W / 2 - snapX) * scale;
+  const py = (player.y + PLAYER_H / 2 - snapY) * scale;
+  const pulse = 0.75 + 0.25 * Math.sin(anim.time * 2.5);
+  const r = 24 * scale * pulse;
+  const halo = ctx.createRadialGradient(px, py, 0, px, py, r);
+  halo.addColorStop(0, "rgba(64,224,208,0.40)");
+  halo.addColorStop(0.45, "rgba(64,224,208,0.18)");
+  halo.addColorStop(1, "rgba(64,224,208,0)");
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(px, py, r, 0, Math.PI * 2);
+  ctx.fill();
+  // Brighter core hugging the feet.
+  const coreR = 9 * scale;
+  const core = ctx.createRadialGradient(px, py, 0, px, py, coreR);
+  core.addColorStop(0, "rgba(180,255,240,0.55)");
+  core.addColorStop(1, "rgba(64,224,208,0)");
+  ctx.fillStyle = core;
+  ctx.beginPath();
+  ctx.arc(px, py, coreR, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.globalCompositeOperation = "source-over";
+}
+
+// One-shot claim bloom: a turquoise flash + ring expanding from the player
+// the moment the objective is absorbed, fading out over REVEAL_TIME.
+function drawClaimGlow(snapX, snapY, scale) {
+  const p = Math.min(1, revealT / REVEAL_TIME);
+  const cx = (player.x + PLAYER_W / 2 - snapX) * scale;
+  const cy = (player.y + PLAYER_H / 2 - snapY) * scale;
+  const diag = Math.hypot(canvas.width, canvas.height);
+  const a = p < 0.12 ? p / 0.12 : Math.max(0, 1 - (p - 0.12) / 0.88);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = "lighter";
+  const bloom = ctx.createRadialGradient(cx, cy, 0, cx, cy, (0.15 + 1.35 * p) * diag);
+  bloom.addColorStop(0, `rgba(200,255,246,${0.9 * a})`);
+  bloom.addColorStop(0.3, `rgba(64,224,208,${0.5 * a})`);
+  bloom.addColorStop(1, "rgba(64,224,208,0)");
+  ctx.fillStyle = bloom;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.strokeStyle = `rgba(190,255,244,${0.85 * a})`;
+  ctx.lineWidth = Math.max(1, 5 * (1 - p));
+  ctx.beginPath();
+  ctx.arc(cx, cy, p * diag, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.globalCompositeOperation = "source-over";
+}
+
 // ----------------------------------------------------------------- HUD
 
 // Built-in 5x7 pixel font: every glyph is 7 rows of 5 cells. Kept in code so
@@ -1345,6 +1498,7 @@ const HUD_COLORS = {
   text: "#f4ead2",
   muted: "#9fb2d6",
   gold: "#ffcf6e",
+  turquoise: "#40e0d0",
   shadow: "#05070d",
   flash: "#ffe08a",
 };
@@ -1452,12 +1606,10 @@ function drawHudPanel(x, y, w, h) {
 function resizeHud() {
   if (!hudCanvas || !hudCtx) return;
   const dpr = viewport.dpr;
-  const cssUnit = viewport.w >= 1700 ? 4 : viewport.w >= 900 ? 3 : 2;
-  hudScale = Math.max(1, Math.floor(cssUnit * dpr));
   hudCanvas.width = Math.max(1, Math.floor(viewport.w * dpr));
-  hudCanvas.height = Math.max(1, HUD_HEIGHT * hudScale);
+  hudCanvas.height = Math.max(1, Math.round(HUD_HEIGHT * hudScale));
   hudCanvas.style.width = viewport.w + "px";
-  hudCanvas.style.height = (HUD_HEIGHT * hudScale / dpr) + "px";
+  hudCanvas.style.height = hudCssH + "px";
   hudViewW = Math.floor(hudCanvas.width / hudScale);
   hudCtx.imageSmoothingEnabled = false;
 }
@@ -1552,6 +1704,16 @@ function drawHud() {
     if (hudItemFlash > 0) line1Color = HUD_COLORS.gold;
     if (heldTile) drawHudSprite(heldTile, slotX, slotY);
     else drawHudAtlasTile(HUD_TILE.emptyHand, slotX, slotY);
+  } else if (playerPassives.has("turquoise-glow")) {
+    // Hands are empty but a passive is active: show it in the slot.
+    line1 = "PASSIVE";
+    line2 = "GLOW";
+    line1Color = HUD_COLORS.muted;
+    line2Color = HUD_COLORS.turquoise;
+    if (hudItemFlash > 0) line2Color = HUD_COLORS.flash;
+    const orb = tiles.get(ORB_ANIM_FRAMES[Math.floor(anim.time * 6) % ORB_ANIM_FRAMES.length]);
+    if (orb) drawHudSprite(orb, slotX, slotY);
+    else drawHudAtlasTile(HUD_TILE.emptyHand, slotX, slotY);
   } else {
     line1 = "HANDS";
     line2 = "EMPTY";
@@ -1645,8 +1807,10 @@ function render() {
   // A carried item rides above the player's head, over the map.
   drawHeldItem();
 
-  // Darkness/lighting, then the red damage flash on top.
+  // Darkness/lighting, then the claim bloom, red damage flash, HUD.
   renderDarkness(snapX, snapY, scale);
+  drawPassiveGlow(snapX, snapY, scale);
+  if (revealT >= 0) drawClaimGlow(snapX, snapY, scale);
   drawDamageFlash();
   drawHud();
 }
@@ -1760,7 +1924,20 @@ function updateCamera(dt = 1 / 60) {
 function resize() {
   viewport.dpr = Math.min(window.devicePixelRatio || 1, 2);
   viewport.w = window.innerWidth;
-  viewport.h = window.innerHeight;
+
+  // The HUD lives in its own strip at the top of the window: reserve its
+  // height up front (HUD art at an integer scale) so the game view below it
+  // is never covered. The strip height is published as --hud-h for CSS.
+  if (hudCanvas && hudCtx) {
+    const cssUnit = viewport.w >= 1700 ? 4 : viewport.w >= 900 ? 3 : 2;
+    hudScale = Math.max(1, Math.floor(cssUnit * viewport.dpr));
+    hudCssH = HUD_HEIGHT * hudScale / viewport.dpr;
+  } else {
+    hudCssH = 0;
+  }
+  document.documentElement.style.setProperty("--hud-h", hudCssH + "px");
+
+  viewport.h = Math.max(1, window.innerHeight - hudCssH);
   canvas.width = Math.floor(viewport.w * viewport.dpr);
   canvas.height = Math.floor(viewport.h * viewport.dpr);
   canvas.style.width = viewport.w + "px";
@@ -1803,6 +1980,7 @@ function frame(time) {
   movePlayer(dx * PLAYER_SPEED * carryScale * dt, dy * PLAYER_SPEED * carryScale * dt);
   updatePlates();
   updateHazards(dt);
+  updatePassivePickup();
   if (dt > 0) {
     player.vx = (player.x - oldX) / dt;
     player.vy = (player.y - oldY) / dt;
@@ -1820,6 +1998,10 @@ function frame(time) {
   }
   anim.time += dt;
   if (hudItemFlash > 0) hudItemFlash = Math.max(0, hudItemFlash - dt * 4);
+  if (revealT >= 0) {
+    revealT += dt;
+    if (revealT >= REVEAL_TIME) revealT = -1;
+  }
 
   updateTorchLight(dt);
   updateEmbers(dt);

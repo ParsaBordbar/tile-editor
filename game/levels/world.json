@@ -1,55 +1,22 @@
 [
   {
-    "file": "room-entry.json",
-    "x": 0,
-    "y": 0,
+    "file": "hub.json",
+    "x": 496,
+    "y": 160,
     "spawn": [
-      32,
-      48
+      1299,
+      227
     ]
   },
   {
-    "file": "room-grand.json",
-    "x": 256,
-    "y": 0
-  },
-  {
-    "file": "test.json",
-    "x": 896,
-    "y": 0
-  },
-  {
-    "file": "room-west.json",
+    "file": "level1.json",
     "x": 0,
-    "y": 192
-  },
-  {
-    "file": "room-treasury.json",
-    "x": 256,
-    "y": 448,
+    "y": 0,
     "dark": true
   },
   {
-    "file": "room-nook.json",
-    "x": 1152,
-    "y": 0
-  },
-  {
-    "file": "room-reliquary.json",
-    "x": 896,
-    "y": 192,
-    "dark": true
-  },
-  {
-    "file": "room-store.json",
-    "x": 1152,
-    "y": 192,
-    "dark": true
-  },
-  {
-    "file": "room-maze.json",
-    "x": 256,
-    "y": 1088,
-    "dark": true
+    "file": "chessboard.json",
+    "x": 1392,
+    "y": 16
   }
 ]

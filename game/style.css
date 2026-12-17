@@ -9,8 +9,11 @@ html, body {
 
 #game {
   display: block;
+  position: fixed;
+  top: var(--hud-h, 0px);
+  left: 0;
   width: 100vw;
-  height: 100vh;
+  height: calc(100vh - var(--hud-h, 0px));
   image-rendering: pixelated;
 }
 

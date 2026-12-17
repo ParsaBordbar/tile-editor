@@ -15,6 +15,8 @@ const toolButtons = [...document.querySelectorAll("[data-tool]")];
 const plateModes = new Set(["hold", "toggle", "once"]);
 const actionTypes = new Set(["move", "clear", "fill"]);
 const ITEM_WEIGHT_MAX = 99;
+// Passive effects items can grant on use (kept in sync with game/game.js).
+const ITEM_PASSIVES = new Set(["turquoise-glow"]);
 
 const sheet = new Image();
 sheet.src = atlasImageData;
@@ -172,7 +174,11 @@ function validateItems(data, width, height) {
     if (!Number.isInteger(item.tile) || !tiles.has(item.tile)) invalid();
     const weight = item.weight === undefined ? 1 : item.weight;
     if (!Number.isInteger(weight) || weight < 1 || weight > ITEM_WEIGHT_MAX) invalid();
-    return { id, x: item.x, y: item.y, tile: item.tile, weight };
+    if (item.passive !== undefined
+        && (typeof item.passive !== "string" || !ITEM_PASSIVES.has(item.passive))) invalid();
+    return item.passive === undefined
+      ? { id, x: item.x, y: item.y, tile: item.tile, weight }
+      : { id, x: item.x, y: item.y, tile: item.tile, weight, passive: item.passive };
   });
 }
 
@@ -406,6 +412,13 @@ function drawItemOverlays() {
     context.textAlign = "center";
     context.textBaseline = "middle";
     context.fillText(String(item.weight), x + 7, y + 6);
+    if (item.passive) {
+      // Turquoise dot marks items that grant a passive effect.
+      context.fillStyle = "#40e0d0";
+      context.beginPath();
+      context.arc(x + cellSize - 4, y + 4, 2.5, 0, Math.PI * 2);
+      context.fill();
+    }
     context.restore();
   }
 }
@@ -728,6 +741,7 @@ function renderItemPanel() {
     ? "Tile: " + tile.name + " (#" + tile.id + ")"
     : "Choose a tile for this item.";
   $("item-weight").value = item.weight;
+  $("item-passive").value = item.passive ?? "";
 }
 
 function editItem(mutator, message) {
@@ -1192,6 +1206,13 @@ $("item-weight").addEventListener("change", (event) => {
   editItem((item) => {
     item.weight = integerInRange(event.target.value, 1, ITEM_WEIGHT_MAX);
   }, "Item weight updated");
+});
+
+$("item-passive").addEventListener("change", (event) => {
+  editItem((item) => {
+    if (event.target.value) item.passive = event.target.value;
+    else delete item.passive;
+  }, "Item passive effect updated");
 });
 
 $("item-use-tile").addEventListener("click", () => {
